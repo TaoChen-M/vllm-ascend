@@ -8,7 +8,9 @@
 namespace optiling {
 namespace {
 constexpr int64_t kTopK = 2048;
-constexpr int64_t kPage = 128;
+constexpr int64_t kMinHotSlots = 2048;
+constexpr int64_t kSmallHotLimit = 16384;
+constexpr int64_t kMaxHotSlots = 32768;
 constexpr int64_t kMaxFallbackTokensPerBlock = 32768;
 constexpr uint32_t kTeamUbBytes = 216 * 1024;
 constexpr uint64_t kDcacheBytes = 32 * 1024;
@@ -41,6 +43,7 @@ enum Attribute : size_t {
   TeamSize,
   MaxUnionRows,
   ResidentNullBlock,
+  BlockSize,
   AttributeCount
 };
 
@@ -77,6 +80,7 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
     attrs[index] = *value;
   }
   const int64_t team = attrs[TeamSize];
+  const int64_t blockSize = attrs[BlockSize];
   OP_CHECK_IF(team != 2 && team != 4, OP_LOGE(name, "Invalid HiSparse team size %lld.", static_cast<long long>(team)),
               return ge::GRAPH_FAILED);
   const auto* logical = context->GetInputShape(Logical);
@@ -87,21 +91,24 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   const int64_t rows = logical->GetOriginShape().GetDim(0);
   const int64_t states = tags->GetOriginShape().GetDim(0);
   const int64_t capacity = tags->GetOriginShape().GetDim(1);
-  OP_CHECK_IF(capacity < 4096 || capacity > 16384 || capacity % kTopK != 0,
+  OP_CHECK_IF(capacity < kMinHotSlots || capacity > kMaxHotSlots,
               OP_LOGE(name, "Invalid Hot state capacity for HiSparse resolve plan."), return ge::GRAPH_FAILED);
   OP_CHECK_IF(attrs[MaxUnionRows] < kTopK || attrs[MaxUnionRows] > capacity,
               OP_LOGE(name, "Invalid maxUnionRows for HiSparse resolve plan."), return ge::GRAPH_FAILED);
   const int64_t requests = attrs[Requests];
   OP_CHECK_IF(rows < requests || rows > INT32_MAX / kTopK || states < requests || states > INT32_MAX / capacity ||
                   !matrix(logical, rows, kTopK) || attrs[LogicalStride] < kTopK || attrs[AttentionStride] < kTopK ||
-                  attrs[AttentionBlockStride] < kPage,
-              OP_LOGE(name, "Invalid request count or TopK layout."), return ge::GRAPH_FAILED);
+                  attrs[HotRows] < blockSize || attrs[HotRows] % blockSize != 0 ||
+                  attrs[AttentionBlockStride] < blockSize ||
+                  (attrs[HotRows] / blockSize - 1) * attrs[AttentionBlockStride] + (blockSize - 1) > INT32_MAX,
+              OP_LOGE(name, "Invalid request count, block size, or TopK layout."), return ge::GRAPH_FAILED);
 
   const auto* source = context->GetInputShape(Source);
   const auto* resident = context->GetInputShape(Resident);
   const auto* valid = context->GetInputShape(ValidRows);
+  const int64_t hotPages = (capacity + blockSize - 1) / blockSize;
   OP_CHECK_IF(!table(source, requests, attrs[SourceStride]) || !table(resident, states, attrs[ResidentStride]) ||
-                  !table(context->GetInputShape(Hot), requests, attrs[HotStride], capacity / kPage) ||
+                  !table(context->GetInputShape(Hot), requests, attrs[HotStride], hotPages) ||
                   !vectorAtLeast(context->GetInputShape(Starts), requests + 1) ||
                   !vectorAtLeast(context->GetInputShape(States), requests) ||
                   !vectorAtLeast(context->GetRequiredInputShape(RequestIds), rows) || !valid ||
@@ -167,13 +174,39 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
               OP_LOGE(name, "Cannot schedule a full HiSparse team."), return ge::GRAPH_FAILED);
   const uint32_t blocks = std::min<int64_t>(requests, cores / team) * team;
 
-  // Each participating AIV publishes a 16-word header and two bitsets, plus
-  // per-hardware-block fallback token storage for >256K spans or >4096 unique tokens.
+  // Each participating AIV publishes a 16-word header and two bitsets (32B-aligned),
+  // optional per-request LRU snapshot for >16K Hot capacities, plus per-hardware-block
+  // fallback scratch for >256K spans or >4096 unique tokens.
+  const int64_t capWords = (capacity + 31) / 32;
+  const int64_t summaryStride = 16 + ((2 * capWords + 7) & ~int64_t{7});
+  const int64_t lruBackupWords = capacity > kSmallHotLimit ? requests * (((capacity + 15) / 16) * 8) : 0;
   const int64_t exchangeWords =
-      requests * team * (16 + 2 * (capacity / 32)) + static_cast<int64_t>(blocks) * kMaxFallbackTokensPerBlock;
+      requests * team * summaryStride + lruBackupWords + static_cast<int64_t>(blocks) * kMaxFallbackTokensPerBlock;
   OP_CHECK_IF(!vectorAtLeast(context->GetOutputShape(Exchange), exchangeWords),
               OP_LOGE(name, "Insufficient space for HiSparse resolve plan peer summaries and fallback tokens."),
               return ge::GRAPH_FAILED);
+
+  const uint64_t bs = static_cast<uint64_t>(blockSize);
+  const bool isPow2 = (bs & (bs - 1)) == 0;
+  uint64_t blockShift = 0;
+  uint64_t divMul = 0;
+  uint64_t divShift = 0;
+  uint64_t blockModeKey = 0;
+  if (bs == 128) {
+    blockShift = 7;
+    blockModeKey = 1;
+  } else if (isPow2) {
+    blockShift = static_cast<uint64_t>(__builtin_ctzll(bs));
+    blockModeKey = 2;
+  } else {
+    // Exact unsigned magic division for all 0 <= x <= INT32_MAX and non-pow2 d in [3, INT32_MAX]:
+    // s = 32 + floor(log2(d)) in [33, 62], m = floor(2^s / d) + 1 < 2^32.
+    const uint64_t log2d = 63ULL - static_cast<uint64_t>(__builtin_clzll(bs));
+    divShift = 32ULL + log2d;
+    divMul = ((1ULL << divShift) / bs) + 1ULL;
+    blockModeKey = 3;
+  }
+  const uint64_t tilingKey = blockModeKey + (capacity > kSmallHotLimit ? 3ULL : 0ULL);
 
   HisparseResolvePlanTilingData data;
   data.set_overlap(overlap);
@@ -197,12 +230,16 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   data.set_coresPerRequest(team);
   data.set_maxUnionRows(attrs[MaxUnionRows]);
   data.set_residentNullBlock(attrs[ResidentNullBlock]);
+  data.set_blockSize(bs);
+  data.set_blockShift(blockShift);
+  data.set_divMul(divMul);
+  data.set_divShift(divShift);
   auto* raw = context->GetRawTilingData();
   auto* workspace = context->GetWorkspaceSizes(1);
   if (!raw || !workspace || raw->GetCapacity() < data.GetDataSize()) return ge::GRAPH_FAILED;
   data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
   raw->SetDataSize(data.GetDataSize());
-  context->SetTilingKey(1U);
+  context->SetTilingKey(tilingKey);
   context->SetBlockDim(blocks);
   workspace[0] = 0;
   return ge::GRAPH_SUCCESS;

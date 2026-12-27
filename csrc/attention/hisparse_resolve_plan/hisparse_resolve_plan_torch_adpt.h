@@ -23,7 +23,7 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
                          int64_t host_rows, int64_t hot_rows, int64_t attention_block_stride, int64_t requests,
                          const at::Tensor& exchange, int64_t team_size,
                          const std::optional<at::Tensor>& refill_plan, const std::optional<at::Tensor>& errors,
-                         int64_t max_union_rows, int64_t resident_null_block) {
+                         int64_t max_union_rows, int64_t resident_null_block, int64_t block_size) {
   const auto device = logical.device();
   auto check_matrix = [device](const at::Tensor& matrix) {
     TORCH_CHECK(matrix.device() == device && matrix.scalar_type() == at::kInt && matrix.dim() == 2 &&
@@ -73,9 +73,11 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
   check(lru, at::kShort);
   TORCH_CHECK(requests > 0 && requests <= INT32_MAX, "HiSparse resolve plan requires a positive int32 request count");
   TORCH_CHECK(team_size == 2 || team_size == 4, "HiSparse resolve plan requires team_size 2 or 4");
+  TORCH_CHECK(block_size >= 1 && block_size <= INT32_MAX,
+              "HiSparse resolve plan requires a positive int32 block_size");
   TORCH_CHECK(tags.dim() == 2 && tags.sizes() == shadow.sizes() && tags.sizes() == lru.sizes() &&
-                  tags.size(1) >= 4096 && tags.size(1) <= 16384 && tags.size(1) % 2048 == 0,
-              "HiSparse resolve plan requires matching Hot state with 4K-16K slots in steps of 2K");
+                  tags.size(1) >= 2048 && tags.size(1) <= 32768,
+              "HiSparse resolve plan requires matching Hot state with 2K-32K slots");
   TORCH_CHECK(max_union_rows >= logical.size(1) && max_union_rows <= tags.size(1),
               "HiSparse resolve plan requires TopK <= max_union_rows <= Hot capacity");
   constexpr int64_t kMaxFallbackTokensPerBlock = 32768;
@@ -84,16 +86,19 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
   const int64_t cores = static_cast<int64_t>(platform->GetCoreNumAiv());
   TORCH_CHECK(cores >= team_size, "HiSparse resolve plan requires at least team_size AIV cores");
   const int64_t blocks = std::min<int64_t>(requests, cores / team_size) * team_size;
+  const int64_t cap = tags.size(1);
+  const int64_t cap_words = (cap + 31) / 32;
+  const int64_t summary_stride = 16 + ((2 * cap_words + 7) & ~int64_t{7});
+  const int64_t lru_backup_words = cap > 16384 ? requests * (((cap + 15) / 16) * 8) : 0;
   const int64_t min_exchange =
-      requests * team_size * (16 + 2 * (tags.size(1) / 32)) + blocks * kMaxFallbackTokensPerBlock;
+      requests * team_size * summary_stride + lru_backup_words + blocks * kMaxFallbackTokensPerBlock;
   TORCH_CHECK(exchange.dim() == 1 && exchange.numel() >= min_exchange,
               "Expected a contiguous int32 exchange buffer for participating AIVs and fallback tokens");
   // SFA's HMA stride includes padding between pages of the same layer.
   // Check the largest mapped row before narrowing its index to int32.
-  constexpr int64_t page = 128;
-  TORCH_CHECK(hot_rows >= page && hot_rows <= INT32_MAX && hot_rows % page == 0 && attention_block_stride >= page &&
-                  attention_block_stride <= INT32_MAX &&
-                  (hot_rows / page - 1) * attention_block_stride + page - 1 <= INT32_MAX,
+  TORCH_CHECK(hot_rows >= block_size && hot_rows <= INT32_MAX && hot_rows % block_size == 0 &&
+                  attention_block_stride >= block_size && attention_block_stride <= INT32_MAX &&
+                  (hot_rows / block_size - 1) * attention_block_stride + block_size - 1 <= INT32_MAX,
               "HiSparse resolve plan requires int32-addressable attention rows");
   TORCH_CHECK(physical.sizes() == logical.sizes(), "Physical output must match logical TopK shape");
   TORCH_CHECK(lengths.has_value() == write_slots.has_value(), "Provide both sequence lengths and write slots");
@@ -120,7 +125,7 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
   EXEC_NPU_CMD(aclnnHisparseResolvePlan, logical, starts, states, source, resident, hot, valid_rows, lengths_t,
                slots_t, request_ids, host_rows, hot_rows, attention_block_stride, requests, logical_stride,
                source_stride, resident_stride, hot_stride, attention_stride, team_size, max_union_rows,
-               resident_null_block, tags, shadow, lru, physical, attention_t, swap_host_t, swap_device_t, swap_counts_t,
-               stats_t, exchange, plan_t, errors_t);
+               resident_null_block, block_size, tags, shadow, lru, physical, attention_t, swap_host_t, swap_device_t,
+               swap_counts_t, stats_t, exchange, plan_t, errors_t);
 }
 }  // namespace vllm_ascend::hisparse

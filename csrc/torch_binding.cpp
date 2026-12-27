@@ -2952,7 +2952,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor(f!)? swap_host, Tensor(g!)? swap_device, Tensor(h!)? swap_counts, Tensor(i!)? stats, "
             "int host_rows, int hot_rows, int attention_block_stride, int requests, "
             "Tensor(j!) exchange, int team_size, Tensor(k!)? refill_plan=None, Tensor(l!)? errors=None, "
-            "int max_union_rows=2048, int resident_null_block=0) -> ()");
+            "int max_union_rows=2048, int resident_null_block=0, int block_size=128) -> ()");
     ops.impl("hisparse_resolve_plan", torch::kPrivateUse1, &vllm_ascend::hisparse::resolve_plan);
     const std::string resolver_schema =
             "(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "

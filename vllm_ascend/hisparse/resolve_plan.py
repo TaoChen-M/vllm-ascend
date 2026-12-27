@@ -8,8 +8,9 @@ import torch
 from vllm.triton_utils import tl, triton
 
 _TOPK = 2048
-_PAGE_SIZE = 128
-_MAX_HOT_SLOTS = 16384
+_MIN_HOT_SLOTS = 2048
+_SMALL_HOT_LIMIT = 16384
+_MAX_HOT_SLOTS = 32768
 _MAX_TOKEN = 1 << 20
 _INT32_MAX = (1 << 31) - 1
 _FALLBACK_WORDS_PER_BLOCK = 32768
@@ -111,10 +112,22 @@ def _is_row_matrix(t, device, *, rows=None, cols=None, min_rows=1, min_cols=1) -
     )
 
 
-def _get_shared_exchange(device: torch.device, requests: int, vector_cores: int) -> torch.Tensor:
+def _exchange_words(requests: int, team: int, capacity: int, blocks: int) -> int:
+    words = (capacity + 31) // 32
+    summary_stride = 16 + ((2 * words + 7) & ~7)
+    lru_backup = requests * (((capacity + 15) // 16) * 8) if capacity > _SMALL_HOT_LIMIT else 0
+    return requests * team * summary_stride + lru_backup + blocks * _FALLBACK_WORDS_PER_BLOCK
+
+
+def _get_shared_exchange(
+    device: torch.device, requests: int, vector_cores: int, capacity: int = _MAX_HOT_SLOTS
+) -> torch.Tensor:
     """Share one stateless peer-summary and fallback scratch buffer across index groups on a device."""
-    max_blocks = max(requests * 2, min(requests * 4, vector_cores))
-    needed = max_blocks * (16 + 2 * (_MAX_HOT_SLOTS // 32)) + vector_cores * _FALLBACK_WORDS_PER_BLOCK
+    max_peer_blocks = max(requests * 2, min(requests * 4, vector_cores))
+    words = (capacity + 31) // 32
+    summary_stride = 16 + ((2 * words + 7) & ~7)
+    lru_backup = requests * (((capacity + 15) // 16) * 8) if capacity > _SMALL_HOT_LIMIT else 0
+    needed = max_peer_blocks * summary_stride + lru_backup + vector_cores * _FALLBACK_WORDS_PER_BLOCK
     buf = _SHARED_EXCHANGE_BUFFERS.get(device)
     if buf is None or buf.numel() < needed:
         with torch.inference_mode(False):
@@ -129,17 +142,19 @@ def supports_resolve_plan(runtime, config, topk: int) -> bool:
     from vllm_ascend.hisparse.ascend_hisparse_cache_handle import get_hot_stride
 
     stride = get_hot_stride(runtime)
+    block_size = config.cache_config.block_size
     return (
         is_950()
         and config.parallel_config.prefill_context_parallel_size == 1
         and config.parallel_config.decode_context_parallel_size == 1
         and not getattr(config.parallel_config, "enable_dbo", False)
-        and config.cache_config.block_size == _PAGE_SIZE
+        and isinstance(block_size, int)
+        and not isinstance(block_size, bool)
+        and 1 <= block_size <= _INT32_MAX
         and config.model_config.max_model_len <= _MAX_TOKEN
         and topk == _TOPK
-        and _TOPK <= runtime.max_union_rows <= stride <= _MAX_HOT_SLOTS
-        and stride >= 4096
-        and stride % _TOPK == 0
+        and _MIN_HOT_SLOTS <= stride <= _MAX_HOT_SLOTS
+        and _TOPK <= runtime.max_union_rows <= stride
     )
 
 
@@ -163,7 +178,7 @@ class ResolvePlan:
     def __init__(self, requests: int, capacity: int, device: torch.device):
         self.cached_tokens = torch.full((requests, capacity), -1, dtype=torch.int32, device=device)
         self.vector_cores = int(torch.npu.get_device_properties(device).vector_core_num)
-        self.peer_summaries = _get_shared_exchange(device, requests, self.vector_cores)
+        self.peer_summaries = _get_shared_exchange(device, requests, self.vector_cores, capacity)
         self.resolve_op = getattr(torch.ops._C_ascend, "hisparse_resolve_plan", None)
 
     def bind_shared_dgi(self, dgi: torch.Tensor) -> torch.Tensor:
@@ -224,37 +239,41 @@ class ResolvePlan:
         dev = self.cached_tokens.device
         num_states, cap = self.cached_tokens.shape
         logical, hot_cache, host_cache = args.get("global_indices"), args.get("hot_cache"), args.get("host_cache")
+        block_size = args.get("source_block_size")
         if (
-            not _is_row_matrix(logical, dev, cols=_TOPK)
+            not isinstance(block_size, int)
+            or isinstance(block_size, bool)
+            or not (1 <= block_size <= _INT32_MAX)
+            or not _is_row_matrix(logical, dev, cols=_TOPK)
             or not _is_contig(query_start_loc, dev, ndim=1, min_len=2)
             or args.get("valid_counts") is not None
-            or args.get("source_block_size") != _PAGE_SIZE
-            or args.get("resident_block_size") != _PAGE_SIZE
+            or args.get("resident_block_size") != block_size
             or not (
                 isinstance(hot_cache, torch.Tensor)
                 and hot_cache.device == dev
                 and hot_cache.ndim >= 2
                 and hot_cache.size(0) >= 1
-                and hot_cache.size(1) == _PAGE_SIZE
+                and hot_cache.size(1) == block_size
             )
             or not (isinstance(host_cache, torch.Tensor) and host_cache.ndim >= 1 and host_cache.size(0) >= 1)
-            or not (4096 <= cap <= _MAX_HOT_SLOTS and cap % _TOPK == 0)
+            or not (_MIN_HOT_SLOTS <= cap <= _MAX_HOT_SLOTS)
             or not (_TOPK <= args.get("max_union_rows", 0) <= cap)
         ):
             return False
         rows = logical.size(0)
         reqs = min(query_start_loc.numel() - 1, num_states, rows)
-        hot_rows = hot_cache.size(0) * _PAGE_SIZE
-        stride = (args.get("attention_block_stride") if attention_stride is None else attention_stride) or _PAGE_SIZE
+        hot_rows = hot_cache.size(0) * block_size
+        hot_pages = (cap + block_size - 1) // block_size
+        stride = (args.get("attention_block_stride") if attention_stride is None else attention_stride) or block_size
         if (
             reqs <= 0
             or rows < reqs
             or rows > _INT32_MAX // _TOPK
-            or not (_PAGE_SIZE <= hot_rows <= _INT32_MAX and _PAGE_SIZE <= stride <= _INT32_MAX)
-            or (hot_rows // _PAGE_SIZE - 1) * stride + (_PAGE_SIZE - 1) > _INT32_MAX
+            or not (block_size <= hot_rows <= _INT32_MAX and block_size <= stride <= _INT32_MAX)
+            or (hot_rows // block_size - 1) * stride + (block_size - 1) > _INT32_MAX
             or not _is_row_matrix(args.get("source_block_table"), dev, min_rows=reqs)
             or not _is_row_matrix(args.get("resident_block_table"), dev, min_rows=num_states)
-            or not _is_row_matrix(args.get("hot_block_table"), dev, min_rows=reqs, min_cols=cap // _PAGE_SIZE)
+            or not _is_row_matrix(args.get("hot_block_table"), dev, min_rows=reqs, min_cols=hot_pages)
             or not _is_contig(args.get("request_state_indices"), dev, ndim=1, min_len=reqs)
             or not _is_contig(args.get("request_ids"), dev, ndim=1, min_len=rows)
             or not (_is_contig(args.get("num_valid_rows"), dev, min_len=1) and args["num_valid_rows"].numel() == 1)
@@ -277,16 +296,18 @@ class ResolvePlan:
         cached = self.bind_shared_dgi(dgi)
         logical = args["global_indices"]
         rows = logical.size(0)
+        cap = cached.size(1)
+        block_size = args["source_block_size"]
         requests = min(query_start_loc.numel() - 1, cached.size(0), rows)
         team = self.cores_per_request(requests)
-        needed = requests * team * (16 + 2 * (cached.size(1) // 32)) + self.vector_cores * _FALLBACK_WORDS_PER_BLOCK
+        needed = _exchange_words(requests, team, cap, self.vector_cores)
         if self.peer_summaries.numel() < needed:
             if torch.npu.is_current_stream_capturing():
                 return False
-            self.peer_summaries = _get_shared_exchange(logical.device, requests, self.vector_cores)
+            self.peer_summaries = _get_shared_exchange(logical.device, requests, self.vector_cores, cap)
         eff_attn_stride = (
             args["attention_block_stride"] if attention_stride is None else attention_stride
-        ) or _PAGE_SIZE
+        ) or block_size
         self.resolve_op(
             logical,
             query_start_loc,
@@ -308,7 +329,7 @@ class ResolvePlan:
             args["swap_counts"],
             args["stats"],
             args["host_cache"].size(0),
-            args["hot_cache"].size(0) * _PAGE_SIZE,
+            args["hot_cache"].size(0) * block_size,
             eff_attn_stride,
             requests,
             self.peer_summaries,
@@ -317,6 +338,7 @@ class ResolvePlan:
             errors[:rows] if errors is not None else None,
             args["max_union_rows"],
             args["resident_null_block"],
+            block_size,
         )
         return True
 
@@ -330,8 +352,11 @@ class ResolvePlan:
             else self.cached_tokens
         )
         states, source = args.get("request_state_indices"), args.get("source_block_table")
+        block_size = args.get("source_block_size")
         if (
-            args.get("source_block_size") != _PAGE_SIZE
+            not isinstance(block_size, int)
+            or isinstance(block_size, bool)
+            or not (1 <= block_size <= _INT32_MAX)
             or not _is_contig(dgi, dev, shape=cached.shape)
             or not _is_contig(states, dev, ndim=1, min_len=1)
             or not _is_row_matrix(source, dev)
@@ -357,5 +382,5 @@ class ResolvePlan:
             REQ_TILE=_SYNC_REQ_TILE,
             SLOT_TILE=_SYNC_SLOT_TILE,
             PAGE_TILE=_SYNC_PAGE_TILE,
-            PAGE_SIZE=_PAGE_SIZE,
+            PAGE_SIZE=block_size,
         )

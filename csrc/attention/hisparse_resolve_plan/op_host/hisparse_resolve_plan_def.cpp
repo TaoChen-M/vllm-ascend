@@ -30,7 +30,7 @@ class HisparseResolvePlan : public OpDef {
 
     for (const char* attr :
          {"hostRows", "hotRows", "attentionBlockStride", "requests", "logicalStride", "sourceStride", "residentStride",
-          "hotStride", "attentionStride", "teamSize", "maxUnionRows", "residentNullBlock"}) {
+          "hotStride", "attentionStride", "teamSize", "maxUnionRows", "residentNullBlock", "blockSize"}) {
       Attr(attr).AttrType(REQUIRED).Int();
     }
 

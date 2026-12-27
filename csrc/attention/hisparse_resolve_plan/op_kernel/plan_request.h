@@ -17,6 +17,8 @@ constexpr int kCutoffBit = 1 << 30;
 constexpr int kDescendingKeyBase = 0x40000000;
 constexpr int kDescriptorWords = 64;  // Parameter area, measured in 64-bit entries.
 
+enum class BlockMode : int { Fixed128 = 0, Pow2 = 1, General = 2 };
+
 enum Field {
   LogicalIndices,
   Starts,
@@ -58,7 +60,11 @@ enum Field {
   RefillPlan,
   MaxUnionRows,
   ResidentNullBlock,
-  StateIndex
+  StateIndex,
+  BlockSize,
+  BlockShift,
+  DivMul,
+  DivShift
 };
 
 using Params = __ubuf__ uint64_t*;
@@ -67,35 +73,126 @@ using GlobalRows = __gm__ int*;
 
 __simt_callee__ inline int min_int(int a, int b) { return a < b ? a : b; }
 
-__simt_callee__ inline int global_physical_row(GlobalRows pages, int cols, int token, int minPage = 1) {
-  const unsigned col = unsigned(token) >> 7;
-  const int block = col < unsigned(cols) ? pages[col] : -1;
-  return block >= minPage && block <= 0xffffff ? (block << 7) + (token & 127) : -1;
-}
+// Compile-time block geometry dispatch:
+// - Fixed128: exact >> 7 / << 7 / & 127 constants (zero overhead vs specialized 128 path).
+// - Pow2:     runtime shifts/masks for any other power-of-2 block_size (1, 16, 32, 64, 256, ...).
+// - General:  exact 32-bit unsigned magic-multiplier division for any non-pow2 block_size >= 3.
+template <BlockMode Mode>
+struct BlockGeom {
+  int blockSize;
+  int blockShift;
+  int blockMask;
+  uint32_t divMul;
+  uint32_t divShift;
 
-__simt_callee__ inline int local_physical_row(LocalWords pages, int token, int minimum) {
-  if (token < 0) return -1;
-  const int block = pages[token >> 7];
-  return block >= minimum && block <= 0xffffff ? (block << 7) + (token & 127) : -1;
-}
-
-__simt_callee__ inline int physical_row(LocalWords pages, GlobalRows backing, int columns, int token, int capacity) {
-  if (unsigned(token) >> 7 >= unsigned(columns)) return -1;
-  if (columns <= capacity) return local_physical_row(pages, token, 1);
-  return global_physical_row(backing, columns, token);
-}
-
-__simt_callee__ inline int resident_physical_row(LocalWords pages, GlobalRows backing, int columns, int token,
-                                                 int capacity, int64_t nullBlock, bool& outOfBounds, int nHot) {
-  if (token < 0 || unsigned(token) >> 7 >= unsigned(columns)) return -1;
-  const int block = columns <= capacity ? pages[token >> 7] : backing[token >> 7];
-  if (block < 0 || int64_t(block) == nullBlock) return -1;
-  if (block > 0xffffff) {
-    outOfBounds = true;
-    return -1;
+  __simt_callee__ inline static BlockGeom load(Params params) {
+    BlockGeom g{};
+    if constexpr (Mode == BlockMode::Fixed128) {
+      g.blockSize = 128;
+      g.blockShift = 7;
+      g.blockMask = 127;
+    } else if constexpr (Mode == BlockMode::Pow2) {
+      g.blockSize = int(params[BlockSize]);
+      g.blockShift = int(params[BlockShift]);
+      g.blockMask = g.blockSize - 1;
+    } else {
+      g.blockSize = int(params[BlockSize]);
+      g.divMul = uint32_t(params[DivMul]);
+      g.divShift = uint32_t(params[DivShift]);
+    }
+    return g;
   }
-  const int row = (block << 7) + (token & 127);
-  if (unsigned(row) >= unsigned(nHot)) {
+
+  __simt_callee__ inline int size() const {
+    if constexpr (Mode == BlockMode::Fixed128) {
+      return 128;
+    } else {
+      return blockSize;
+    }
+  }
+
+  __simt_callee__ inline unsigned div(unsigned x) const {
+    if constexpr (Mode == BlockMode::Fixed128) {
+      return x >> 7;
+    } else if constexpr (Mode == BlockMode::Pow2) {
+      return x >> blockShift;
+    } else {
+      return unsigned((uint64_t(x) * uint64_t(divMul)) >> divShift);
+    }
+  }
+
+  __simt_callee__ inline int rem(int x, unsigned q) const {
+    if constexpr (Mode == BlockMode::Fixed128) {
+      return x & 127;
+    } else if constexpr (Mode == BlockMode::Pow2) {
+      return x & blockMask;
+    } else {
+      return x - int(q) * blockSize;
+    }
+  }
+
+  __simt_callee__ inline int row_from_block(int block, int offset, int minPage) const {
+    if (block < minPage) return -1;
+    if constexpr (Mode == BlockMode::Fixed128) {
+      return block <= 0xffffff ? (block << 7) + offset : -1;
+    } else if constexpr (Mode == BlockMode::Pow2) {
+      const int64_t row = (int64_t(block) << blockShift) + offset;
+      return row <= 0x7fffffff ? int(row) : -1;
+    } else {
+      const int64_t row = int64_t(block) * int64_t(blockSize) + offset;
+      return row <= 0x7fffffff ? int(row) : -1;
+    }
+  }
+
+  __simt_callee__ inline bool live_tag(int tag, int block, int token, int remTok) const {
+    if constexpr (Mode == BlockMode::Fixed128) {
+      return tag >= 128 && (tag >> 7) == block && ((tag ^ token) & 127) == 0;
+    } else if constexpr (Mode == BlockMode::Pow2) {
+      return tag >= blockSize && (tag >> blockShift) == block && ((tag ^ token) & blockMask) == 0;
+    } else {
+      return tag >= blockSize && block >= 1 && int64_t(block) * int64_t(blockSize) + int64_t(remTok) == int64_t(tag);
+    }
+  }
+};
+
+template <BlockMode Mode>
+__simt_callee__ inline int global_physical_row(const BlockGeom<Mode>& geom, GlobalRows pages, int cols, int token,
+                                               int minPage = 1) {
+  if (token < 0) return -1;
+  const unsigned col = geom.div(unsigned(token));
+  const int block = col < unsigned(cols) ? pages[col] : -1;
+  return geom.row_from_block(block, geom.rem(token, col), minPage);
+}
+
+template <BlockMode Mode>
+__simt_callee__ inline int local_physical_row(const BlockGeom<Mode>& geom, LocalWords pages, int token, int minimum) {
+  if (token < 0) return -1;
+  const unsigned col = geom.div(unsigned(token));
+  const int block = pages[col];
+  return geom.row_from_block(block, geom.rem(token, col), minimum);
+}
+
+template <BlockMode Mode>
+__simt_callee__ inline int physical_row(const BlockGeom<Mode>& geom, LocalWords pages, GlobalRows backing, int columns,
+                                        int token, int capacity) {
+  if (token < 0) return -1;
+  const unsigned col = geom.div(unsigned(token));
+  if (col >= unsigned(columns)) return -1;
+  const int block = columns <= capacity ? pages[col] : backing[col];
+  return geom.row_from_block(block, geom.rem(token, col), 1);
+}
+
+template <BlockMode Mode>
+__simt_callee__ inline int resident_physical_row(const BlockGeom<Mode>& geom, LocalWords pages, GlobalRows backing,
+                                                 int columns, int token, int capacity, int64_t nullBlock,
+                                                 bool& outOfBounds, int nHot) {
+  if (token < 0) return -1;
+  const unsigned col = geom.div(unsigned(token));
+  if (col >= unsigned(columns)) return -1;
+  const int block = columns <= capacity ? pages[col] : backing[col];
+  if (block < 0 || int64_t(block) == nullBlock) return -1;
+  const int row = geom.row_from_block(block, geom.rem(token, col), 0);
+  if (row < 0 || unsigned(row) >= unsigned(nHot)) {
     outOfBounds = true;
     return -1;
   }

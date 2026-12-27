@@ -8,7 +8,7 @@ using LocalU32 = __ubuf__ unsigned*;
 using LocalU16 = __ubuf__ uint16_t*;
 using GlobalI64 = __gm__ int64_t*;
 enum Extra : int {
-  Capacity = StateIndex + 1,
+  Capacity = DivShift + 1,
   CoresPerRequest,
   CoreRank,
   Exchange,
@@ -19,9 +19,14 @@ enum Extra : int {
   ActiveRows,
   UniqueCount,
   TokenOwnerOff,
-  ExchangeTokens
+  ExchangeTokens,
+  HotPageCount,
+  SummaryStride,
+  LruBackup,
+  SummaryOutOff,
+  StaleMaskOff
 };
-static_assert(ExchangeTokens < kDescriptorWords);
+static_assert(StaleMaskOff < kDescriptorWords);
 // UB offsets are in 32-bit words relative to storage, after Params.
 // [0, MergeScratch)       input selections, then column routes
 // [MergeScratch, AboveCutoff)  page tables and merge lists, then rank index,
@@ -30,7 +35,9 @@ static_assert(ExchangeTokens < kDescriptorWords);
 constexpr int PartitionAlignment = 256;
 constexpr int CompactTokenLimit = 1 << 18;
 constexpr int MaxHotSlots = 16384;
+constexpr int MaxLargeHotSlots = 32768;
 constexpr int MaxWords = MaxHotSlots / 32;
+constexpr int MaxLargeWords = MaxLargeHotSlots / 32;
 constexpr int MergeCapacity = 8704;
 constexpr int MergeScratch = MaxHotSlots, MergedPairs = MergeScratch + 2 * MergeCapacity;
 constexpr int Snapshot = 2 * MaxHotSlots;
@@ -62,19 +69,66 @@ constexpr int Bounds = Summary + SummaryWords + 2 * MaxWords;
 constexpr int BeginCol = Bounds, EndCol = BeginCol + 8, ValidColumns = EndCol + 8, RowOffset = ValidColumns + 8;
 constexpr int RowValid = RowOffset + 8, Written = RowValid + 8, RowCount = Written + 8;
 constexpr int HotPages = RowCount + 8;
+constexpr int MaxLocalHotPages = 256;
 constexpr int PageCache = MergedPairs;
-constexpr int SlotFlag = 1 << 14, SlotMask = SlotFlag - 1;
-constexpr int ScanTmp = HotPages + 128;
+// Bit 15 flags stale LRU slots and producer token routes (supports up to 32K slots and 16K unique tokens).
+constexpr int SlotFlag = 1 << 15, SlotMask = SlotFlag - 1;
+constexpr int ScanTmp = HotPages + MaxLocalHotPages;
 // A compact shard can keep its union in the 16 KiB gap between
 // the bitmap directory and the cached Host page table.
 constexpr int UniqueTokens = MergeScratch + 12288;
 constexpr int MaxCachedTokens = Snapshot - UniqueTokens;
 constexpr int CachedHostPages = MergeScratch + 8192;
+
+// LargeHot (>16K..32K) UB partition inside [MergeScratch, AboveCutoff):
+constexpr int SlotMatches32k = AboveCutoff - MaxLargeHotSlots / 2;  // 34816..51200 (64 KiB, int16_t[32768])
+constexpr int TempHostPages32k = Snapshot;                          // 32768..34816 (8 KiB)
+constexpr int TempHostPages32kCap = SlotMatches32k - Snapshot;      // 2048 pages
+constexpr int SummaryOutFast32k = MergeScratch + 4096;              // 20480..22544 (16 + 2048 words)
+constexpr int StaleMaskFast32k = SummaryOutFast32k + SummaryWords + 2 * MaxLargeWords;  // 22544..23568
+constexpr int MissMaskFast32k = StaleMaskFast32k + MaxLargeWords;                       // 23568..24080
+constexpr int MissBaseFast32k = MissMaskFast32k + MaxWords;                             // 24080..24592
+constexpr int SummaryOutSlow32k = Snapshot;                                             // 32768..34832
+constexpr int MissMaskSlow32k = SummaryOutSlow32k + SummaryWords + 2 * MaxLargeWords;   // 34832..35344
+constexpr int MissBaseSlow32k = MissMaskSlow32k + MaxWords;                             // 35344..35856
+constexpr int Peers32k = Snapshot;                                                      // 32768..41024 (4 * 2064)
+constexpr int Victims32k = Peers32k;                                                    // 32768..40960 (16384 u16)
+constexpr int PeerHit32k = Peers32k + 4 * (SummaryWords + 2 * MaxLargeWords);           // 41024..42048
+constexpr int PeerDup32k = PeerHit32k + MaxLargeWords;                                  // 42048..43072
+constexpr int HitBase32k = PeerDup32k + MaxLargeWords;                                  // 43072..44096
+constexpr int StaleMaskSlow32k = HitBase32k + MaxLargeWords;                            // 44096..45120
+
 static_assert(CachedHostPages + MaxRetainedPages == UniqueTokens);
-static_assert((ScanTmp + 128 + 2 * kDescriptorWords) * 4 <= 216 * 1024);
+static_assert((ScanTmp + 32 + 288 + 288 + 2 * kDescriptorWords) * 4 <= 216 * 1024);
 static_assert(PeerScratchEnd + 512 <= AboveCutoff && PageCache + 16384 <= AboveCutoff);
 static_assert(MergedPairs + 8192 <= SlotMatches && Snapshot + MaxHotSlots / 2 <= SlotMatches);
 static_assert(MissBase + MaxWords <= HitBase);
+static_assert(UniqueTokens + MaxCachedTokens <= TempHostPages32k);
+static_assert(MissBaseFast32k + MaxWords <= UniqueTokens);
+static_assert(StaleMaskFast32k + MaxLargeWords <= CachedHostPages);
+static_assert(Victims32k + MaxHotSlots / 2 <= PeerHit32k);
+static_assert(StaleMaskSlow32k + MaxLargeWords <= AboveCutoff);
+static_assert((SummaryOutFast32k & 7) == 0 && (SummaryOutSlow32k & 7) == 0 && (Peers32k & 7) == 0);
+
+template <BlockMode Mode, bool LargeHot>
+__simt_callee__ inline int hot_page_block(LocalWords scratch, GlobalRows hotTable, int hotPageCount, unsigned page) {
+  if constexpr (Mode == BlockMode::Fixed128 && !LargeHot) {
+    (void)hotTable;
+    (void)hotPageCount;
+    return scratch[HotPages + page];
+  } else {
+    return hotPageCount <= MaxLocalHotPages ? scratch[HotPages + page] : asc_ldcg(hotTable + page);
+  }
+}
+
+template <BlockMode Mode, bool LargeHot>
+__simt_callee__ inline int hot_physical_row(const BlockGeom<Mode>& geom, LocalWords scratch, GlobalRows hotTable,
+                                            int hotPageCount, int slot) {
+  if (slot < 0) return -1;
+  const unsigned page = geom.div(unsigned(slot));
+  const int block = hot_page_block<Mode, LargeHot>(scratch, hotTable, hotPageCount, page);
+  return geom.row_from_block(block, geom.rem(slot, page), 0);
+}
 
 __simt_callee__ inline int warp_inclusive_sum(int value, int lane) {
 #pragma unroll
@@ -124,7 +178,6 @@ __simt_callee__ inline int lower_bound(LocalWords row, int key, int lane) {
          __popc(asc_ballot(b >= 0 && (b & (kCutoffBit - 1)) < key));
 }
 
-
 constexpr int32_t kNegFloatBase = int32_t(0xbf800000);
 constexpr int32_t kNegFloatInv = int32_t(0x40800000);
 constexpr int kTailStageBase = MergeScratch + 16384;  // 32B-aligned staging for up to 3 leading segment-2 proposals per row.
@@ -172,7 +225,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void scan_prefix_fallback(P
 }
 
 __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params params,
-                                         AscendC::LocalTensor<float> storage, LocalWords scratch, int rows) {
+                                              AscendC::LocalTensor<float> storage, LocalWords scratch, int rows) {
   auto memI32 = storage.ReinterpretCast<int32_t>();
   auto memU32 = storage.ReinterpretCast<uint32_t>();
   auto memI64 = storage.ReinterpretCast<int64_t>();
@@ -457,8 +510,10 @@ __simt_callee__ inline void adjust_mtp_partition(LocalWords scratch, int rows, i
 // opposite the page tables, so indexing can skip the full bitmap scan.
 // Every warp covers 32 original columns. Row prefix counts also cover
 // Resident and speculative selections, neither of which enters the LRU.
+template <BlockMode Mode>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Params params, LocalWords scratch,
                                                                             int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int rows = int(params[RowLimit]) - int(params[FirstRow]), first = params[FirstRow], state = params[StateIndex];
   const int rank = params[CoreRank], teamSize = params[CoresPerRequest];
@@ -475,11 +530,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
     const int64_t nullBlk = int64_t(params[ResidentNullBlock]);
     int64_t p =
         !writes ? -1 : (params[Slots64] ? ((GlobalI64)params[WriteSlots])[r] : ((GlobalRows)params[WriteSlots])[r]);
-    scratch[Written + tid] = (p >= 0 && p < 0x7fffffff && (p >> 7) != nullBlk) ? int(p) : -1;
+    scratch[Written + tid] = (p >= 0 && p < 0x7fffffff && int64_t(geom.div(unsigned(p))) != nullBlk) ? int(p) : -1;
   }
-  if (tid < int(params[Capacity]) / 128) {
-    int page = ((GlobalRows)params[HotTable])[request * params[HotStride] + tid];
-    scratch[HotPages + tid] = page;
+  const int hotPageCount = int(params[HotPageCount]);
+  if (hotPageCount <= MaxLocalHotPages) {
+    GlobalRows hotTable = (GlobalRows)params[HotTable] + request * params[HotStride];
+    for (int p = tid; p < hotPageCount; p += kThreads) {
+      scratch[HotPages + p] = hotTable[p];
+    }
   }
   if (warp == 2) {
     int lower = 1 << 20, upper = 0;
@@ -574,19 +632,25 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
           const int delta = token - base;
           physical = delta <= row ? scratch[Written + delta] : -1;
         } else {
-          const unsigned pg = unsigned(token) >> 7;
+          const unsigned pg = geom.div(unsigned(token));
+          const int remTok = geom.rem(token, pg);
           if (pg < unsigned(devCols)) {
             const int blk = resTbl[pg];
-            if (blk >= 0 && blk != nullBlock32 && blk <= 0xffffff) {
-              const int cand = (blk << 7) + (token & 127);
-              if (unsigned(cand) < unsigned(nHot)) physical = cand;
+            if (blk >= 0 && blk != nullBlock32) {
+              const int cand = geom.row_from_block(blk, remTok, 0);
+              if (cand >= 0 && unsigned(cand) < unsigned(nHot)) {
+                physical = cand;
+              } else if (hasOverlap) {
+                __trap();
+              }
             }
           }
           if (physical < 0 && pg < unsigned(srcCols)) {
             const int blk = hstTbl[pg];
-            if (blk >= 1 && blk <= 0xffffff) {
-              const int host = (blk << 7) + (token & 127);
-              needsHost = unsigned(host) < unsigned(nHost);
+            if (blk >= 1) {
+              const int host = geom.row_from_block(blk, remTok, 1);
+              needsHost = host >= 0 && unsigned(host) < unsigned(nHost);
+              if (hasOverlap && !needsHost) __trap();
             }
           }
         }
@@ -615,8 +679,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       bool current = writes && token >= base && token >= 0;
       bool badResident = false;
       int physical = current ? -1
-                             : resident_physical_row(scratch + resOff, resident, devCols, token, resCap, nullBlock,
-                                                     badResident, nHot);
+                             : resident_physical_row(geom, scratch + resOff, resident, devCols, token, resCap,
+                                                     nullBlock, badResident, nHot);
       if (current) {
         int delta = token - base;
         physical = delta <= row ? scratch[Written + delta] : -1;
@@ -624,11 +688,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
         __trap();
       }
       int host = -1;
-      if (!current && physical < 0 && token >= 0 && unsigned(token) >> 7 < unsigned(srcCols)) {
-        const int blk = srcCols <= 8192 ? (scratch + hostPages)[token >> 7] : source[token >> 7];
-        if (blk >= 1) {
-          host = blk <= 0xffffff ? (blk << 7) + (token & 127) : -1;
-          if (hasOverlap && (blk > 0xffffff || unsigned(host) >= unsigned(nHost))) __trap();
+      if (!current && physical < 0 && token >= 0) {
+        const unsigned pg = geom.div(unsigned(token));
+        if (pg < unsigned(srcCols)) {
+          const int blk = srcCols <= 8192 ? (scratch + hostPages)[pg] : source[pg];
+          if (blk >= 1) {
+            host = geom.row_from_block(blk, geom.rem(token, pg), 1);
+            if (hasOverlap && (host < 0 || unsigned(host) >= unsigned(nHost))) __trap();
+          }
         }
       }
       bool needsHost = !current && physical < 0 && host >= 0 && unsigned(host) < unsigned(nHost);
@@ -859,8 +926,47 @@ __simt_callee__ inline int index_token_bitmap(Params params, LocalWords scratch,
   return total;
 }
 
+template <BlockMode Mode>
+__simt_callee__ inline int classify_slot_compact(const BlockGeom<Mode>& geom, LocalWords cached, int cols,
+                                                 LocalU32 bits, LocalU16 base, int low, int high, int token, int tag) {
+  const unsigned page = token >= 0 ? geom.div(unsigned(token)) : unsigned(cols);
+  const int block = page < unsigned(cols) ? cached[page] : 0;
+  const int remTok = token >= 0 ? geom.rem(token, page) : 0;
+  const bool live = geom.live_tag(tag, block, token, remTok);
+  const bool current = live && token >= low && token < high;
+  const int k = current ? token - low : 0;
+  const unsigned word = bits[k >> 5];
+  const bool hit = current && (word & (1U << (k & 31)));
+  int match = live || (tag == -1 && token == -1) ? -1 : -2;
+  if (hit) match = base[k >> 5] + count_prior_bits(word, k);
+  return match;
+}
+
+template <BlockMode Mode>
+__simt_callee__ inline int classify_slot_general(const BlockGeom<Mode>& geom, LocalWords cached, GlobalRows source,
+                                                 int cols, int cacheLimit, LocalU32 bits, LocalU16 base, int low,
+                                                 int high, bool compact, bool useSortedMerge, int token, int tag) {
+  int check = physical_row(geom, cached, source, cols, token, cacheLimit);
+  int match = (tag >= geom.size() && tag == check) || (tag == -1 && token == -1) ? -1 : -2;
+  if (match == -1 && token >= low && token < high) {
+    int k = token - low;
+    unsigned b = bits[k >> 5];
+    if (b & (1U << (k & 31))) {
+      if (!compact && useSortedMerge) {
+        match = base[k >> 8] + count_prior_bits(b, k);
+        for (int i = (k >> 8) << 3; i < (k >> 5); ++i) match += __popc(bits[i]);
+      } else {
+        match = base[k >> 5] + count_prior_bits(b, k);
+      }
+    }
+  }
+  return match;
+}
+
+template <BlockMode Mode>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Params params, LocalWords scratch,
                                                                               int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
   int tid = threadIdx.x;
   bool useSortedMerge = params[UseSortedMerge];
   int uniqueTokens =
@@ -886,7 +992,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Pa
   // Process four coalesced tiles at a time. Keep all eight GM loads
   // independent of both page translation and UID selection.
   if (compact && cols <= 8192) {
-    for (int start = tid; start < capacity; start += 4 * kThreads) {
+    const int fullCap = capacity & ~(4 * kThreads - 1);
+    for (int start = tid; start < fullCap; start += 4 * kThreads) {
       int keys[4], host[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -895,38 +1002,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Pa
       }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        int token = keys[j], tag = host[j];
-        unsigned page = unsigned(token) >> 7;
-        int block = page < unsigned(cols) ? cached[page] : 0;
-        bool live = tag >= 128 && (tag >> 7) == block && ((tag ^ token) & 127) == 0;
-        bool current = live && token >= low && token < high;
-        int k = current ? token - low : 0;
-        unsigned word = bits[k >> 5];
-        bool hit = current && (word & (1U << (k & 31)));
-        int match = live || (tag == -1 && token == -1) ? -1 : -2;
-        if (hit) match = base[k >> 5] + count_prior_bits(word, k);
-        flags[start + j * kThreads] = int16_t(match);
+        flags[start + j * kThreads] =
+            int16_t(classify_slot_compact(geom, cached, cols, bits, base, low, high, keys[j], host[j]));
       }
+    }
+    for (int s = fullCap + tid; s < capacity; s += kThreads) {
+      int token = asc_ldcg(cachedTokens + s), tag = asc_ldcg(hostRows + s);
+      flags[s] = int16_t(classify_slot_compact(geom, cached, cols, bits, base, low, high, token, tag));
     }
   } else {
 #pragma unroll 4
     for (int s = tid; s < capacity; s += kThreads) {
       int token = asc_ldcg(cachedTokens + s), tag = asc_ldcg(hostRows + s);
-      int check = physical_row(cached, source, cols, token, cacheLimit);
-      int match = tag >= 0 && tag == check ? -1 : -2;
-      if (match == -1 && token >= low && token < high) {
-        int k = token - low;
-        unsigned b = bits[k >> 5];
-        if (b & (1U << (k & 31))) {
-          if (!compact && useSortedMerge) {
-            match = base[k >> 8] + count_prior_bits(b, k);
-            for (int i = (k >> 8) << 3; i < (k >> 5); ++i) match += __popc(bits[i]);
-          } else {
-            match = base[k >> 5] + count_prior_bits(b, k);
-          }
-        }
-      }
-      flags[s] = int16_t(match);
+      flags[s] = int16_t(classify_slot_general(geom, cached, source, cols, cacheLimit, bits, base, low, high, compact,
+                                               useSortedMerge, token, tag));
     }
   }
   asc_syncthreads();
@@ -954,9 +1043,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void index_sorted_fast(Para
   }
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions_ub(Params params, LocalWords scratch) {
+template <BlockMode Mode>
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions_ub(Params params, LocalWords scratch,
+                                                                            int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
   const int tid = threadIdx.x, uniqueTokens = params[UniqueCount], capacity = params[Capacity];
+  const int words = (capacity + 31) >> 5;
+  const int capPadded = (capacity + 511) & ~511;
   const int low = params[FirstToken], high = params[TokenLimit], cols = params[SourceCols];
+  const int hotPageCount = int(params[HotPageCount]);
+  const unsigned hotBlocks = geom.div(unsigned(params[HotRows]));
+  GlobalRows hotTable = (GlobalRows)params[HotTable] + request * params[HotStride];
   auto bits = (LocalU32)(scratch + MergeScratch);
   auto base = (LocalU16)(scratch + MergeScratch + 8192);
   auto cachedPages = scratch + RetainedPages;
@@ -964,56 +1061,52 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions_ub(Para
   auto ubHostRows = scratch + UbHostRowsOff;
   auto snapshot = (LocalU16)(scratch + EarlySnapshot);
   auto tokenOwner = scratch + FastTokenOwnerOff;
-  auto hits = (LocalU32)(scratch + Summary + SummaryWords), duplicateMask = hits + capacity / 32;
+  auto hits = (LocalU32)(scratch + Summary + SummaryWords), duplicateMask = hits + words;
 
-  if (tid < capacity / 128 && unsigned(scratch[HotPages + tid]) >= (params[HotRows] >> 7))
-    asc_atomic_max(scratch + Summary + MissingPage, 1);
+  for (int p = tid; p < hotPageCount; p += kThreads) {
+    if (unsigned(hot_page_block<Mode, false>(scratch, hotTable, hotPageCount, p)) >= hotBlocks) {
+      asc_atomic_max(scratch + Summary + MissingPage, 1);
+    }
+  }
 
   bool invalid = false, repeated = false;
-  for (int r = tid; r < capacity; r += kThreads) {
-    int slot = int(snapshot[r]);
-    const bool inBounds = unsigned(slot) < unsigned(capacity);
-    invalid |= !inBounds;
-    slot = inBounds ? slot : 0;
-    int token = ubCachedTokens[slot];
-    int tag = ubHostRows[slot];
-    unsigned page = unsigned(token) >> 7;
-    int block = page < unsigned(cols) ? cachedPages[page] : 0;
-    bool live = tag >= 128 && (tag >> 7) == block && ((tag ^ token) & 127) == 0;
-    bool current = live && token >= low && token < high;
-    int k = current ? token - low : 0;
-    unsigned word = bits[k >> 5];
-    bool hit = current && (word & (1U << (k & 31)));
-    int id = live || (tag == -1 && token == -1) ? -1 : -2;
-    if (hit) id = base[k >> 5] + count_prior_bits(word, k);
-    if (id >= 0) {
-      int prev = asc_atomic_max(tokenOwner + id, r);
-      repeated |= prev >= 0;
+  for (int r = tid; r < capPadded; r += kThreads) {
+    const bool inCap = r < capacity;
+    int id = -1;
+    if (inCap) {
+      int slot = int(snapshot[r]);
+      const bool inBounds = unsigned(slot) < unsigned(capacity);
+      invalid |= !inBounds;
+      slot = inBounds ? slot : 0;
+      int token = ubCachedTokens[slot];
+      int tag = ubHostRows[slot];
+      id = classify_slot_compact(geom, cachedPages, cols, bits, base, low, high, token, tag);
+      if (id >= 0) {
+        int prev = asc_atomic_max(tokenOwner + id, r);
+        repeated |= prev >= 0;
+      }
+      snapshot[r] = uint16_t(slot | (id == -2 ? SlotFlag : 0));
     }
-    snapshot[r] = uint16_t(slot | (id == -2 ? SlotFlag : 0));
-    unsigned mask = asc_ballot(id >= 0);
-    if (!(tid & 31)) hits[r >> 5] = mask;
+    unsigned mask = asc_ballot(inCap && id >= 0);
+    if (!(tid & 31) && r < capacity) hits[r >> 5] = mask;
   }
   if (invalid) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
   if (repeated) asc_atomic_max(scratch + Summary + RepeatedSlot, 1);
   asc_syncthreads();
   if (scratch[Summary + RepeatedSlot]) {
-    for (int r = tid; r < capacity; r += kThreads) {
-      int slot = int(snapshot[r] & SlotMask);
-      int token = ubCachedTokens[slot];
-      int tag = ubHostRows[slot];
-      unsigned page = unsigned(token) >> 7;
-      int block = page < unsigned(cols) ? cachedPages[page] : 0;
-      bool live = tag >= 128 && (tag >> 7) == block && ((tag ^ token) & 127) == 0;
-      bool current = live && token >= low && token < high;
-      int k = current ? token - low : 0;
-      unsigned word = bits[k >> 5];
-      bool hit = current && (word & (1U << (k & 31)));
-      int id = hit ? int(base[k >> 5] + count_prior_bits(word, k)) : -1;
-      unsigned mask = asc_ballot(id >= 0 && tokenOwner[id] != r);
-      if (!(tid & 31)) duplicateMask[r >> 5] = mask;
+    for (int r = tid; r < capPadded; r += kThreads) {
+      const bool inCap = r < capacity;
+      int id = -1;
+      if (inCap) {
+        int slot = int(snapshot[r] & SlotMask);
+        int token = ubCachedTokens[slot];
+        int tag = ubHostRows[slot];
+        id = classify_slot_compact(geom, cachedPages, cols, bits, base, low, high, token, tag);
+      }
+      unsigned mask = asc_ballot(inCap && id >= 0 && tokenOwner[id] != r);
+      if (!(tid & 31) && r < capacity) duplicateMask[r >> 5] = mask;
     }
-  } else if (tid < capacity / 32) {
+  } else if (tid < words) {
     duplicateMask[tid] = 0;
   }
   asc_syncthreads();
@@ -1046,55 +1139,70 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions_ub(Para
   }
 }
 
-
 __simt_callee__ inline LocalU16 lru_snapshot(Params params, LocalWords scratch) {
   const bool staged = params[RowLimit] - params[FirstRow] <= MaxRowsWithEarlyLru && params[Capacity] <= PrefetchSlots;
   return (LocalU16)(scratch + (staged ? EarlySnapshot : Snapshot));
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions(Params params, LocalWords scratch) {
+template <BlockMode Mode>
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions(Params params, LocalWords scratch,
+                                                                         int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
   int tid = threadIdx.x, uniqueTokens = params[UniqueCount], capacity = params[Capacity];
+  const int words = (capacity + 31) >> 5;
+  const int capPadded = (capacity + 511) & ~511;
+  const int hotPageCount = int(params[HotPageCount]);
+  const unsigned hotBlocks = geom.div(unsigned(params[HotRows]));
+  GlobalRows hotTable = (GlobalRows)params[HotTable] + request * params[HotStride];
   auto flags = (__ubuf__ int16_t*)(scratch + SlotMatches);
   auto snapshot = lru_snapshot(params, scratch);
   auto tokenOwner = scratch + MergeScratch;
-  auto hits = (LocalU32)(scratch + Summary + SummaryWords), duplicateMask = hits + capacity / 32;
+  auto hits = (LocalU32)(scratch + Summary + SummaryWords), duplicateMask = hits + words;
   bool invalid = false;
-  if (tid < capacity / 128 && unsigned(scratch[HotPages + tid]) >= (params[HotRows] >> 7))
-    asc_atomic_max(scratch + Summary + MissingPage, 1);
-  bool repeated = false;
-  for (int r = tid; r < capacity; r += kThreads) {
-    int slot = int(snapshot[r]);
-    // Core may reserve one extra TopK of slack, e.g. 10240 slots for
-    // MTP3. Masking by cap-1 would alias valid non-power-of-two slots.
-    const bool inBounds = unsigned(slot) < unsigned(capacity);
-    invalid |= !inBounds;
-    slot = inBounds ? slot : 0;
-    int id = flags[slot];
-    if (id >= 0) {
-      int prev = asc_atomic_max(tokenOwner + id, r);
-      repeated |= prev >= 0;
+  for (int p = tid; p < hotPageCount; p += kThreads) {
+    if (unsigned(hot_page_block<Mode, false>(scratch, hotTable, hotPageCount, p)) >= hotBlocks) {
+      asc_atomic_max(scratch + Summary + MissingPage, 1);
     }
-    snapshot[r] = uint16_t(slot | (id == -2 ? SlotFlag : 0));
-    unsigned mask = asc_ballot(id >= 0);
-    if (!(tid & 31)) hits[r / 32] = mask;
+  }
+  bool repeated = false;
+  for (int r = tid; r < capPadded; r += kThreads) {
+    const bool inCap = r < capacity;
+    int id = -1;
+    if (inCap) {
+      int slot = int(snapshot[r]);
+      // Core may reserve one extra TopK of slack, e.g. 10240 slots for
+      // MTP3. Masking by cap-1 would alias valid non-power-of-two slots.
+      const bool inBounds = unsigned(slot) < unsigned(capacity);
+      invalid |= !inBounds;
+      slot = inBounds ? slot : 0;
+      id = flags[slot];
+      if (id >= 0) {
+        int prev = asc_atomic_max(tokenOwner + id, r);
+        repeated |= prev >= 0;
+      }
+      snapshot[r] = uint16_t(slot | (id == -2 ? SlotFlag : 0));
+    }
+    unsigned mask = asc_ballot(inCap && id >= 0);
+    if (!(tid & 31) && r < capacity) hits[r >> 5] = mask;
   }
   if (invalid) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
   if (repeated) asc_atomic_max(scratch + Summary + RepeatedSlot, 1);
   asc_syncthreads();
   if (scratch[Summary + RepeatedSlot]) {
-    for (int r = tid; r < capacity; r += kThreads) {
-      int id = flags[snapshot[r] & SlotMask];
-      unsigned mask = asc_ballot(id >= 0 && tokenOwner[id] != r);
-      if (!(tid & 31)) duplicateMask[r / 32] = mask;
+    for (int r = tid; r < capPadded; r += kThreads) {
+      const bool inCap = r < capacity;
+      int id = inCap ? int(flags[snapshot[r] & SlotMask]) : -1;
+      unsigned mask = asc_ballot(inCap && id >= 0 && tokenOwner[id] != r);
+      if (!(tid & 31) && r < capacity) duplicateMask[r >> 5] = mask;
     }
-  } else if (tid < capacity / 32) {
+  } else if (tid < words) {
     duplicateMask[tid] = 0;
   }
   asc_syncthreads();
   auto miss = (LocalU32)(scratch + MissMask);
   for (int i = tid; i < ((uniqueTokens + 511) & ~511); i += kThreads) {
     unsigned mask = asc_ballot(i < uniqueTokens && tokenOwner[i] < 0);
-    if (!(tid & 31)) miss[i / 32] = mask;
+    if (!(tid & 31)) miss[i >> 5] = mask;
   }
   asc_syncthreads();
   int count = 0;
@@ -1120,14 +1228,430 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions(Params 
   }
 }
 
+// Fused index + match + eviction plan + parallel LRU snapshot for >16K..32K Hot capacities.
+// Packs (rank << 15) | slot in tokenOwner so commit_refills_32k resolves hits without holding a 64 KiB UB snapshot.
+template <BlockMode Mode>
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_and_plan_32k(Params params, LocalWords scratch,
+                                                                             int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
+  const int tid = threadIdx.x;
+  const bool useSortedMerge = params[UseSortedMerge];
+  const int uniqueTokens =
+      useSortedMerge ? index_sorted_tokens(params, scratch, tid) : index_token_bitmap(params, scratch, tid);
+  const int capacity = int(params[Capacity]), state = int(params[StateIndex]);
+  const int low = int(params[FirstToken]), high = int(params[TokenLimit]);
+  const int words = (capacity + 31) >> 5;
+  const int capPadded = (capacity + 511) & ~511;
+  const int teamSize = int(params[CoresPerRequest]), rank = int(params[CoreRank]);
+  const bool compact = high - low <= CompactTokenLimit;
+  const bool fast32k = compact && uniqueTokens <= MaxCachedTokens;
+
+  auto bits = (LocalU32)(scratch + MergeScratch);
+  auto base = (LocalU16)(scratch + MergeScratch + (compact ? 8192 : MaxHotSlots));
+  GlobalRows source = (GlobalRows)params[HostTable] + request * params[SourceStride];
+  GlobalRows cachedTokens = (GlobalRows)params[CachedTokens] + state * capacity;
+  GlobalRows hostRows = (GlobalRows)params[HostRowTags] + state * capacity;
+  const int cols = int(params[SourceCols]);
+  const bool retained =
+      int(params[RowLimit]) - int(params[FirstRow]) <= MaxRowsWithHostPages && cols <= MaxRetainedPages;
+  LocalWords cached = scratch + (retained ? RetainedPages : TempHostPages32k);
+  const int cacheLimit = retained ? MaxRetainedPages : (fast32k ? TempHostPages32kCap : 0);
+  if (!retained && cacheLimit && cols <= cacheLimit) {
+    for (int i = tid; i < cols; i += kThreads) cached[i] = source[i];
+  }
+  asc_syncthreads();
+
+  auto flagsUb = (__ubuf__ int16_t*)(scratch + SlotMatches32k);
+  auto flagsGm = (__gm__ int16_t*)((GlobalRows)params[ExchangeTokens] + MaxHotSlots);
+  if (fast32k && cols <= cacheLimit) {
+    const int fullCap = capacity & ~(4 * kThreads - 1);
+    for (int start = tid; start < fullCap; start += 4 * kThreads) {
+      int keys[4], host[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        keys[j] = asc_ldcg(cachedTokens + start + j * kThreads);
+        host[j] = asc_ldcg(hostRows + start + j * kThreads);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        flagsUb[start + j * kThreads] =
+            int16_t(classify_slot_compact(geom, cached, cols, bits, base, low, high, keys[j], host[j]));
+      }
+    }
+    for (int s = fullCap + tid; s < capacity; s += kThreads) {
+      int token = asc_ldcg(cachedTokens + s), tag = asc_ldcg(hostRows + s);
+      flagsUb[s] = int16_t(classify_slot_compact(geom, cached, cols, bits, base, low, high, token, tag));
+    }
+  } else {
+#pragma unroll 4
+    for (int s = tid; s < capacity; s += kThreads) {
+      int token = asc_ldcg(cachedTokens + s), tag = asc_ldcg(hostRows + s);
+      int match = classify_slot_general(geom, cached, source, cols, cacheLimit, bits, base, low, high, compact,
+                                        useSortedMerge, token, tag);
+      if (fast32k) {
+        flagsUb[s] = int16_t(match);
+      } else {
+        asc_stcg(flagsGm + s, int16_t(match));
+      }
+    }
+    if (!fast32k) asc_threadfence();
+  }
+  asc_syncthreads();
+
+  // bits/base in [MergeScratch, ...) are now dead; reuse MergeScratch for tokenOwner.
+  auto tokenOwner = scratch + MergeScratch;
+  for (int i = tid; i < uniqueTokens; i += kThreads) tokenOwner[i] = -1;
+  if (!tid) {
+    params[UniqueCount] = uniqueTokens;
+    params[TokenOwnerOff] = MergeScratch;
+    params[SummaryOutOff] = fast32k ? SummaryOutFast32k : SummaryOutSlow32k;
+    params[StaleMaskOff] = fast32k ? StaleMaskFast32k : StaleMaskSlow32k;
+    scratch[Summary + InvalidSlot] = scratch[Summary + RepeatedSlot] = scratch[Summary + MissingPage] = 0;
+  }
+  const int hotPageCount = int(params[HotPageCount]);
+  const unsigned hotBlocks = geom.div(unsigned(params[HotRows]));
+  GlobalRows hotTable = (GlobalRows)params[HotTable] + request * params[HotStride];
+  for (int p = tid; p < hotPageCount; p += kThreads) {
+    if (unsigned(hot_page_block<Mode, true>(scratch, hotTable, hotPageCount, p)) >= hotBlocks) {
+      asc_atomic_max(scratch + Summary + MissingPage, 1);
+    }
+  }
+  asc_syncthreads();
+
+  const int summaryOutOff = fast32k ? SummaryOutFast32k : SummaryOutSlow32k;
+  const int staleMaskOff = fast32k ? StaleMaskFast32k : StaleMaskSlow32k;
+  const int missMaskOff = fast32k ? MissMaskFast32k : MissMaskSlow32k;
+  const int missBaseOff = fast32k ? MissBaseFast32k : MissBaseSlow32k;
+  auto hits = (LocalU32)(scratch + summaryOutOff + SummaryWords);
+  auto duplicateMask = hits + words;
+  auto staleMask = (LocalU32)(scratch + staleMaskOff);
+
+  auto lru = (__gm__ int16_t*)params[Lru] + state * capacity;
+  const uint64_t lruBackupStride = (((uint64_t(capacity) + 15ULL) / 16ULL) * 8ULL);
+  auto lruBackup = (__gm__ int16_t*)((GlobalRows)params[LruBackup] + uint64_t(request) * lruBackupStride);
+  const int segStart = (capacity * rank) / teamSize;
+  const int segEnd = (capacity * (rank + 1)) / teamSize;
+
+  bool invalid = false, repeated = false;
+  const int fullCapLru = capacity & ~(4 * kThreads - 1);
+  for (int start = tid; start < fullCapLru; start += 4 * kThreads) {
+    int rawSlots[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      rawSlots[j] = int(asc_ldcg(lru + start + j * kThreads));
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int r = start + j * kThreads;
+      const int rawSlot = rawSlots[j];
+      if (r >= segStart && r < segEnd) asc_stcg(lruBackup + r, int16_t(rawSlot));
+      const bool inBounds = unsigned(rawSlot) < unsigned(capacity);
+      invalid |= !inBounds;
+      const int slot = inBounds ? rawSlot : 0;
+      const int id = fast32k ? int(flagsUb[slot]) : int(asc_ldcg(flagsGm + slot));
+      if (id >= 0) {
+        int prev = asc_atomic_max(tokenOwner + id, (r << 15) | slot);
+        repeated |= prev >= 0;
+      }
+      unsigned hitWord = asc_ballot(id >= 0);
+      unsigned staleWord = asc_ballot(id == -2);
+      if (!(tid & 31)) {
+        hits[r >> 5] = hitWord;
+        staleMask[r >> 5] = staleWord;
+      }
+    }
+  }
+  for (int r = fullCapLru + tid; r < capPadded; r += kThreads) {
+    const bool inCap = r < capacity;
+    int id = -1;
+    if (inCap) {
+      int rawSlot = int(asc_ldcg(lru + r));
+      if (r >= segStart && r < segEnd) asc_stcg(lruBackup + r, int16_t(rawSlot));
+      const bool inBounds = unsigned(rawSlot) < unsigned(capacity);
+      invalid |= !inBounds;
+      int slot = inBounds ? rawSlot : 0;
+      id = fast32k ? int(flagsUb[slot]) : int(asc_ldcg(flagsGm + slot));
+      if (id >= 0) {
+        int prev = asc_atomic_max(tokenOwner + id, (r << 15) | slot);
+        repeated |= prev >= 0;
+      }
+    }
+    unsigned hitWord = asc_ballot(inCap && id >= 0);
+    unsigned staleWord = asc_ballot(inCap && id == -2);
+    if (!(tid & 31) && r < capacity) {
+      hits[r >> 5] = hitWord;
+      staleMask[r >> 5] = staleWord;
+    }
+  }
+  if (invalid) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
+  if (repeated) asc_atomic_max(scratch + Summary + RepeatedSlot, 1);
+  asc_syncthreads();
+
+  if (scratch[Summary + RepeatedSlot]) {
+    for (int r = tid; r < capPadded; r += kThreads) {
+      const bool inCap = r < capacity;
+      int id = -1;
+      if (inCap) {
+        int rawSlot = int(asc_ldcg(lru + r));
+        int slot = unsigned(rawSlot) < unsigned(capacity) ? rawSlot : 0;
+        id = fast32k ? int(flagsUb[slot]) : int(asc_ldcg(flagsGm + slot));
+      }
+      unsigned mask = asc_ballot(inCap && id >= 0 && (tokenOwner[id] >> 15) != r);
+      if (!(tid & 31) && r < capacity) duplicateMask[r >> 5] = mask;
+    }
+  } else {
+    for (int w = tid; w < words; w += kThreads) duplicateMask[w] = 0;
+  }
+  asc_syncthreads();
+
+  auto miss = (LocalU32)(scratch + missMaskOff);
+  for (int i = tid; i < ((uniqueTokens + 511) & ~511); i += kThreads) {
+    unsigned mask = asc_ballot(i < uniqueTokens && tokenOwner[i] < 0);
+    if (!(tid & 31)) miss[i >> 5] = mask;
+  }
+  asc_syncthreads();
+  int count = 0;
+  if (uniqueTokens <= kTopK) {
+    if (tid < 32) {
+      int w = 2 * tid;
+      int a = w * 32 < uniqueTokens ? __popc(miss[w]) : 0;
+      int b = (w + 1) * 32 < uniqueTokens ? __popc(miss[w + 1]) : 0;
+      int prior = scan_word_pairs(a, b, tid, count);
+      scratch[missBaseOff + w] = prior;
+      scratch[missBaseOff + w + 1] = prior + a;
+    }
+  } else {
+    scratch[missBaseOff + tid] =
+        exclusive_scan(scratch + ScanTmp, tid * 32 < uniqueTokens ? __popc(miss[tid]) : 0, tid, count);
+  }
+  asc_syncthreads();
+  for (int i = tid; i < uniqueTokens; i += kThreads) {
+    if (tokenOwner[i] < 0) tokenOwner[i] = -1 - scratch[missBaseOff + (i >> 5)] - count_prior_bits(miss[i >> 5], i);
+  }
+  if (!tid) scratch[Summary + Misses] = count;
+  asc_syncthreads();
+  if (tid < SummaryWords) {
+    scratch[summaryOutOff + tid] = scratch[Summary + tid];
+  }
+  asc_threadfence();
+}
+
+// Shared output emission tail for both UpTo16K (LargeHot=false) and UpTo32K (LargeHot=true):
+// clears unused swap entries, writes updated Hot tags/shadow/swaps, emits physical/attention/refill_plan,
+// and publishes per-core refill group bitmaps.
+template <BlockMode Mode, bool LargeHot>
+__simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Params params, LocalWords scratch,
+                                                int request, int tid, int teamSize, int rank, int first, int rows,
+                                                int shift, int row, int totalMisses, int missOffset, int prior,
+                                                int aboveCount, LocalU16 snapshot, LocalU16 victims,
+                                                GlobalRows hotTable, int hotPageCount, GlobalRows hostRows,
+                                                GlobalRows cachedTokens, bool hasSwaps, GlobalRows src,
+                                                GlobalRows dst) {
+  unsigned lowMask = 0, highMask = 0;
+  auto refillMask = (LocalU32)(scratch + ScanTmp);
+  if (hasSwaps) {
+    if (rank == 0 && tid < rows && params[SwapCounts]) {
+      int left = totalMisses - tid * kTopK;
+      int n = left > 0 ? min_int(kTopK, left) : 0;
+      ((GlobalRows)params[SwapCounts])[first + tid] = n;
+    }
+    const int totalSlots = rows * kTopK;
+    const int alignStart = (totalMisses + 3) & ~3;
+    if (rank == 0 && totalMisses + tid < alignStart && totalMisses + tid < totalSlots) {
+      asc_stcg(src + totalMisses + tid, int32_t{-1});
+      asc_stcg(dst + totalMisses + tid, int32_t{-1});
+    }
+    if (alignStart < totalSlots) {
+      auto src4 = (__gm__ int4*)src;
+      auto dst4 = (__gm__ int4*)dst;
+      const int4 neg1{-1, -1, -1, -1};
+      const int i4Start = alignStart >> 2;
+      const int i4End = totalSlots >> 2;
+      for (int i4 = i4Start + rank * kThreads + tid; i4 < i4End; i4 += teamSize * kThreads) {
+        asc_stcg(src4 + i4, neg1);
+        asc_stcg(dst4 + i4, neg1);
+      }
+    }
+  }
+  asc_syncthreads();
+  const int uniqueTokens = params[UniqueCount];
+  const bool useCachedTokens =
+      params[TokenLimit] - params[FirstToken] <= CompactTokenLimit && uniqueTokens <= MaxCachedTokens;
+  auto tokenOwner = scratch + int(params[TokenOwnerOff]);
+  GlobalRows source = (GlobalRows)params[HostTable] + request * params[SourceStride];
+  const int columns = params[SourceCols];
+  if (useCachedTokens) {
+    for (int i = tid; i < uniqueTokens; i += kThreads) {
+      int a = tokenOwner[i];
+      int j = missOffset - 1 - a;
+      int slot;
+      if constexpr (LargeHot) {
+        slot = a < 0 ? int(victims[-1 - a]) : (a & SlotMask);
+      } else {
+        slot = a < 0 ? int(victims[j]) : (snapshot[a] & SlotMask);
+      }
+      int value = hot_physical_row<Mode, LargeHot>(geom, scratch, hotTable, hotPageCount, slot);
+      // Preserve the miss bit until each query has emitted its signed route.
+      tokenOwner[i] = a < 0 ? ~value : value;
+      if (a < 0) {
+        int token = scratch[UniqueTokens + i];
+        int pages = rows <= MaxRowsWithHostPages ? RetainedPages : CachedHostPages;
+        int host = physical_row(geom, scratch + pages, source, columns, token, MaxRetainedPages);
+        scratch[UniqueTokens + i] = host;
+        asc_stcg(cachedTokens + slot, token);
+        asc_stcg(hostRows + slot, host);
+        if (hasSwaps) {
+          asc_stcg(src + j, host);
+          asc_stcg(dst + j, value);
+        }
+      }
+    }
+    asc_syncthreads();
+  }
+  // Inactive lanes must still reach the refill mask barrier below.
+  if (row < rows) {
+    const int begin = scratch[BeginCol + row], end = rank == teamSize - 1 ? kTopK : scratch[EndCol + row];
+    GlobalRows physical = (GlobalRows)params[PhysicalIndices] + (first + row) * kTopK;
+    GlobalRows attention = params[AttentionIndices]
+                               ? (GlobalRows)params[AttentionIndices] + (first + row) * params[AttentionStride]
+                               : nullptr;
+    const bool hasPlan = params[RefillPlan] != 0;
+    GlobalRows plan = hasPlan ? (GlobalRows)params[RefillPlan] + (first + row) * kRefillStride : nullptr;
+    const int blockStride = params[AttentionBlockStride];
+    const int bias = prior - scratch[Prefix + row * 64];
+    const int colStep = 1 << shift;
+    const int colInit = begin + (tid & (colStep - 1));
+    if (useCachedTokens) {
+      for (int col = colInit; col < end; col += colStep) {
+        const int i = row * kTopK + col;
+        int value = scratch[i];
+        int route = -1;
+        if (value < -1) {
+          const int taggedId = -2 - value;
+          const int id = taggedId & SlotMask;
+          value = tokenOwner[id];
+          if (value < 0) {
+            value = ~value;
+            const int host = scratch[UniqueTokens + id];
+            route = (taggedId & SlotFlag) ? host : -2 - host;
+          }
+        }
+        const int tile = i >> 5;
+        const int p = bias + scratch[Prefix + tile];
+        const unsigned strong = scratch[AboveCutoff + tile], tie = scratch[CutoffTies + tile];
+        const int aboveRank = (p >> 16) + count_prior_bits(strong, col);
+        const int tieRank = (p & 65535) + count_prior_bits(tie, col);
+        const int dest = value < 0 ? kTopK - 1 - col + aboveRank + tieRank
+                                   : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
+        int packed = -1;
+        if (value >= 0) {
+          const unsigned blk = geom.div(unsigned(value));
+          packed = int(blk) * blockStride + geom.rem(value, blk);
+        }
+        asc_stcg(physical + dest, value);
+        if (attention) asc_stcg(attention + dest, packed);
+        if (hasPlan) {
+          asc_stcg(plan + dest, value < 0 ? -1 : route);
+          if (value >= 0 && route != -1) {
+            const int group = dest >> 5;
+            const unsigned bit = 1U << (group & 31);
+            lowMask |= group < 32 ? bit : 0;
+            highMask |= group >= 32 ? bit : 0;
+          }
+        }
+      }
+    } else {
+      GlobalRows exchangeTokens = (GlobalRows)params[ExchangeTokens];
+      for (int col = colInit; col < end; col += colStep) {
+        const int i = row * kTopK + col;
+        int value = scratch[i];
+        int route = -1;
+        if (value < -1) {
+          const int taggedId = -2 - value;
+          const int id = taggedId & SlotMask;
+          const int assignment = tokenOwner[id];
+          const int j = missOffset - 1 - assignment;
+          int slot;
+          if constexpr (LargeHot) {
+            slot = assignment < 0 ? int(victims[-1 - assignment]) : (assignment & SlotMask);
+          } else {
+            slot = assignment < 0 ? int(victims[j]) : (snapshot[assignment] & SlotMask);
+          }
+          value = hot_physical_row<Mode, LargeHot>(geom, scratch, hotTable, hotPageCount, slot);
+          if (assignment < 0 && (hasPlan || (taggedId & SlotFlag))) {
+            const int token = asc_ldcg(exchangeTokens + id);
+            const int host = global_physical_row(geom, source, params[SourceCols], token);
+            route = (taggedId & SlotFlag) ? host : -2 - host;
+            if (taggedId & SlotFlag) {
+              asc_stcg(cachedTokens + slot, token);
+              asc_stcg(hostRows + slot, host);
+              if (hasSwaps) {
+                asc_stcg(src + j, host);
+                asc_stcg(dst + j, value);
+              }
+            }
+          }
+          if (unsigned(value) >= params[HotRows]) value = -1;
+        }
+        const int tile = i >> 5;
+        const int p = bias + scratch[Prefix + tile];
+        const unsigned strong = scratch[AboveCutoff + tile], tie = scratch[CutoffTies + tile];
+        const int aboveRank = (p >> 16) + count_prior_bits(strong, col);
+        const int tieRank = (p & 65535) + count_prior_bits(tie, col);
+        const int dest = value < 0 ? kTopK - 1 - col + aboveRank + tieRank
+                                   : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
+        int packed = -1;
+        if (value >= 0) {
+          const unsigned blk = geom.div(unsigned(value));
+          packed = int(blk) * blockStride + geom.rem(value, blk);
+        }
+        asc_stcg(physical + dest, value);
+        if (attention) asc_stcg(attention + dest, packed);
+        if (hasPlan) {
+          asc_stcg(plan + dest, value < 0 ? -1 : route);
+          if (value >= 0 && route != -1) {
+            const int group = dest >> 5;
+            const unsigned bit = 1U << (group & 31);
+            lowMask |= group < 32 ? bit : 0;
+            highMask |= group >= 32 ? bit : 0;
+          }
+        }
+      }
+    }
+  }
+  if (params[RefillPlan]) {
+    // Reconverge before shuffle, including lanes outside the last tile.
+#pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+      lowMask |= asc_shfl_down(lowMask, delta, 32);
+      highMask |= asc_shfl_down(highMask, delta, 32);
+    }
+    if (!(tid & 31)) {
+      refillMask[tid >> 4] = lowMask;
+      refillMask[(tid >> 4) + 1] = highMask;
+    }
+    asc_syncthreads();
+    // Each core owns two words in the plan tail until the cross-core barrier.
+    if (tid < rows * kRefillMaskWords) {
+      GlobalRows out = (GlobalRows)params[RefillPlan] + (first + tid / kRefillMaskWords) * kRefillStride + kTopK;
+      const int warps = 1 << (shift - 5);
+      unsigned mask = 0;
+      for (int w = 0; w < warps; ++w) mask |= refillMask[((tid >> 1) * warps + w) * 2 + (tid & 1)];
+      asc_stcg(out + kRefillMaskWords * rank + (tid & 1), int32_t(mask));
+    }
+  }
+}
+
 // Assemble a request-wide LRU without moving token lists between cores.
 // A duplicate is eligible only when ordinary victims cannot cover all misses.
+template <BlockMode Mode>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params params, LocalWords scratch,
                                                                          int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
   const int tid = threadIdx.x, teamSize = params[CoresPerRequest], rank = params[CoreRank];
   const int first = params[FirstRow], rows = int(params[RowLimit]) - first, state = params[StateIndex],
             capacity = params[Capacity];
-  const int words = capacity / 32, stride = SummaryWords + 2 * words;
+  const int words = (capacity + 31) >> 5, stride = int(params[SummaryStride]);
   const int shift = rows == 1 ? 9 : rows == 2 ? 8 : rows <= 4 ? 7 : 6;
   const int row = tid >> shift;
   const int localMisses = scratch[Summary + Misses];
@@ -1179,12 +1703,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   scratch[PeerDup + tid] = duplicates;
   scratch[HitBase + tid] = prefix;
   // The one word covering our first victim already knows its exact interval.
-  const int victimBegin = 32 * tid - (prefix >> 16);
-  if (tid < words && victimBegin <= missOffset && missOffset < victimBegin + 32 - __popc(hits)) {
+  const int victimBegin = 32 * tid - int(unsigned(prefix) >> 16);
+  const int wordSlots = min_int(32, capacity - 32 * tid);
+  if (tid < words && victimBegin <= missOffset && missOffset < victimBegin + wordSlots - __popc(hits)) {
     scratch[ScanTmp] = tid;
   }
   asc_syncthreads();
-  const int totalHits = total >> 16;
+  const int totalHits = int(unsigned(total) >> 16);
   const int totalDuplicates = total & 65535;
   const int unmatched = capacity - totalHits;
   const int reclaims = totalMisses > unmatched ? min_int(totalMisses - unmatched, totalDuplicates) : 0;
@@ -1196,16 +1721,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     if (!tid) params[StateIndex] = uint64_t(-2);
     return;
   }
+  const int hotPageCount = int(params[HotPageCount]);
+  const unsigned hotBlocks = geom.div(unsigned(params[HotRows]));
+  GlobalRows hotTable = (GlobalRows)params[HotTable] + request * params[HotStride];
   // A short request may have unbacked trailing Hot pages. Require
   // backing only for selected hits and the actual victim prefix.
   if (scratch[Summary + MissingPage]) {
     int bad = 0;
     for (int r = tid; r < capacity; r += kThreads) {
       unsigned mask = scratch[PeerHit + (r >> 5)];
-      int evict = r - (scratch[HitBase + (r >> 5)] >> 16) - count_prior_bits(mask, r);
+      int evict = r - int(unsigned(scratch[HitBase + (r >> 5)]) >> 16) - count_prior_bits(mask, r);
       int slot = snapshot[r] & SlotMask;
       if (((mask >> (r & 31)) & 1U) || evict < totalMisses)
-        bad |= unsigned(scratch[HotPages + (slot >> 7)]) >= (params[HotRows] >> 7);
+        bad |= unsigned(hot_page_block<Mode, false>(scratch, hotTable, hotPageCount, geom.div(unsigned(slot)))) >=
+               hotBlocks;
     }
     if (bad) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
     asc_syncthreads();
@@ -1216,7 +1745,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
       return;
     }
   }
-  const int segment = capacity / teamSize;
+  const int segStart = (capacity * rank) / teamSize;
+  const int segEnd = (capacity * (rank + 1)) / teamSize;
   // Limit reads to this shard's interval of the old LRU and the
   // words containing its victims. An exceptional reclaim may span both.
   if (!reclaims && localMisses) {
@@ -1224,18 +1754,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     for (int r = 32 * lo + tid; r < capacity; r += kThreads) {
       int w = r >> 5;
       unsigned mask = scratch[PeerHit + w];
-      int index = r - (scratch[HitBase + w] >> 16) - count_prior_bits(mask, r);
+      int index = r - int(unsigned(scratch[HitBase + w]) >> 16) - count_prior_bits(mask, r);
       if (index >= missOffset + localMisses) break;
       if (index >= missOffset && !(mask & (1U << (r & 31)))) victims[index] = snapshot[r] & SlotMask;
     }
   }
-  const int from = reclaims ? 0 : rank * segment;
-  const int until = reclaims ? capacity : from + segment;
+  const int from = reclaims ? 0 : segStart;
+  const int until = reclaims ? capacity : segEnd;
   for (int r = from + tid; r < until; r += kThreads) {
     int w = r >> 5;
     unsigned flag = 1U << (r & 31);
     unsigned mask = scratch[PeerHit + w];
-    int h = (scratch[HitBase + w] >> 16) + count_prior_bits(mask, r);
+    int h = int(unsigned(scratch[HitBase + w]) >> 16) + count_prior_bits(mask, r);
     int reclaimed = 0;
     bool recycle = false;
     if (reclaims) {
@@ -1249,7 +1779,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     bool victim = !(mask & flag) || recycle;
     int index = recycle ? unmatched + reclaimed : r - h;
     if (reclaims && victim && index >= missOffset && index < missOffset + localMisses) victims[index] = uint16_t(slot);
-    if (!reclaims || (r >= rank * segment && r < (rank + 1) * segment)) {
+    if (!reclaims || (r >= segStart && r < segEnd)) {
       int out = available + h - reclaimed;
       if (victim) {
         out = index < totalMisses ? available - totalMisses + index : index - totalMisses;
@@ -1267,181 +1797,182 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     asc_atomic_add(stats + 1, int64_t(totalMisses));
   }
   // The scan is complete. Reuse its scratch for each query's local refill mask.
-  unsigned lowMask = 0, highMask = 0;
-  auto refillMask = (LocalU32)(scratch + ScanTmp);
-  if (hasSwaps) {
-    if (rank == 0 && tid < rows && params[SwapCounts]) {
-      int left = totalMisses - tid * kTopK;
-      int n = left > 0 ? min_int(kTopK, left) : 0;
-      ((GlobalRows)params[SwapCounts])[first + tid] = n;
+  emit_commit_outputs<Mode, false>(geom, params, scratch, request, tid, teamSize, rank, first, rows, shift, row,
+                                   totalMisses, missOffset, prior, aboveCount, snapshot, victims, hotTable,
+                                   hotPageCount, hostRows, cachedTokens, hasSwaps, src, dst);
+}
+
+// LargeHot (>16K..32K) commit: scans 2 bitmap words per thread, reads immutable L2-hot lruBackup,
+// and resolves hit slots directly from tokenOwner[id] & SlotMask without a 64 KiB UB snapshot.
+template <BlockMode Mode>
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills_32k(Params params, LocalWords scratch,
+                                                                             int request) {
+  const auto geom = BlockGeom<Mode>::load(params);
+  const int tid = threadIdx.x, teamSize = params[CoresPerRequest], rank = params[CoreRank];
+  const int first = params[FirstRow], rows = int(params[RowLimit]) - first, state = params[StateIndex],
+            capacity = params[Capacity];
+  const int words = (capacity + 31) >> 5, stride = int(params[SummaryStride]);
+  const int shift = rows == 1 ? 9 : rows == 2 ? 8 : rows <= 4 ? 7 : 6;
+  const int row = tid >> shift;
+  const int localMisses = scratch[Summary + Misses];
+  const int w0 = 2 * tid, w1 = w0 + 1;
+  int totalMisses = 0, missOffset = 0, hostReferences = 0;
+  int prior = 0, aboveCount = 0, invalid = 0, anyRepeated = 0;
+  unsigned h0 = 0, h1 = 0, d0 = 0, d1 = 0;
+  for (int p = 0; p < teamSize; ++p) {
+    auto s = scratch + Peers32k + p * stride;
+    if (p < rank) {
+      missOffset += s[Misses];
+      prior += s[row];
     }
-    const int totalSlots = rows * kTopK;
-    const int alignStart = (totalMisses + 3) & ~3;
-    if (rank == 0 && totalMisses + tid < alignStart && totalMisses + tid < totalSlots) {
-      asc_stcg(src + totalMisses + tid, int32_t{-1});
-      asc_stcg(dst + totalMisses + tid, int32_t{-1});
+    aboveCount += s[row] >> 16;
+    totalMisses += s[Misses];
+    invalid |= s[InvalidSlot];
+    anyRepeated |= s[RepeatedSlot];
+    hostReferences += s[References];
+    if (w0 < words) h0 |= unsigned(s[SummaryWords + w0]);
+    if (w1 < words) h1 |= unsigned(s[SummaryWords + w1]);
+  }
+  if (anyRepeated) {
+    for (int p = 0; p < teamSize; ++p) {
+      auto s = scratch + Peers32k + p * stride;
+      if (w0 < words) d0 |= unsigned(s[SummaryWords + words + w0]);
+      if (w1 < words) d1 |= unsigned(s[SummaryWords + words + w1]);
     }
-    if (alignStart < totalSlots) {
-      auto src4 = (__gm__ int4*)src;
-      auto dst4 = (__gm__ int4*)dst;
-      const int4 neg1{-1, -1, -1, -1};
-      const int i4Start = alignStart >> 2;
-      const int i4End = totalSlots >> 2;
-      for (int i4 = i4Start + rank * kThreads + tid; i4 < i4End; i4 += teamSize * kThreads) {
-        asc_stcg(src4 + i4, neg1);
-        asc_stcg(dst4 + i4, neg1);
-      }
-    }
+  }
+  if (!rank && tid < rows * 8 && params[Errors]) {
+    ((GlobalRows)params[Errors])[first * 8 + tid] = 0;
+  }
+  if (invalid) {
+    if (params[RefillPlan]) __trap();
+    if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
+    if (!tid) params[StateIndex] = uint64_t(-2);
+    return;
+  }
+  auto victims = (LocalU16)(scratch + Victims32k);
+  auto staleMask = (LocalU32)(scratch + int(params[StaleMaskOff]));
+  const uint64_t lruBackupStride = (((uint64_t(capacity) + 15ULL) / 16ULL) * 8ULL);
+  auto lruBackup = (__gm__ int16_t*)((GlobalRows)params[LruBackup] + uint64_t(request) * lruBackupStride);
+  GlobalRows hostRows = (GlobalRows)params[HostRowTags] + state * capacity;
+  GlobalRows cachedTokens = (GlobalRows)params[CachedTokens] + state * capacity;
+  auto order = (__gm__ int16_t*)params[Lru] + state * capacity;
+  const bool hasSwaps = params[SwapHost] != 0;
+  GlobalRows src = hasSwaps ? (GlobalRows)params[SwapHost] + first * kTopK : nullptr;
+  GlobalRows dst = hasSwaps ? (GlobalRows)params[SwapDevice] + first * kTopK : nullptr;
+
+  const int c0 = (__popc(h0) << 16) | __popc(d0);
+  const int c1 = (__popc(h1) << 16) | __popc(d1);
+  int total;
+  const int prefix0 = exclusive_scan(scratch + ScanTmp, c0 + c1, tid, total);
+  const int prefix1 = prefix0 + c0;
+  if (w0 < words) {
+    scratch[PeerHit32k + w0] = h0;
+    scratch[PeerDup32k + w0] = d0;
+    scratch[HitBase32k + w0] = prefix0;
+    const int vb0 = 32 * w0 - int(unsigned(prefix0) >> 16);
+    const int ws0 = min_int(32, capacity - 32 * w0);
+    if (vb0 <= missOffset && missOffset < vb0 + ws0 - __popc(h0)) scratch[ScanTmp] = w0;
+  }
+  if (w1 < words) {
+    scratch[PeerHit32k + w1] = h1;
+    scratch[PeerDup32k + w1] = d1;
+    scratch[HitBase32k + w1] = prefix1;
+    const int vb1 = 32 * w1 - int(unsigned(prefix1) >> 16);
+    const int ws1 = min_int(32, capacity - 32 * w1);
+    if (vb1 <= missOffset && missOffset < vb1 + ws1 - __popc(h1)) scratch[ScanTmp] = w1;
   }
   asc_syncthreads();
-  int uniqueTokens = params[UniqueCount];
-  bool useCachedTokens = params[TokenLimit] - params[FirstToken] <= CompactTokenLimit &&
-                         uniqueTokens <= MaxCachedTokens;
-  auto tokenOwner = scratch + int(params[TokenOwnerOff]);
-  GlobalRows source = (GlobalRows)params[HostTable] + request * params[SourceStride];
-  const int columns = params[SourceCols];
-  if (useCachedTokens) {
-    for (int i = tid; i < uniqueTokens; i += kThreads) {
-      int a = tokenOwner[i];
-      int j = missOffset - 1 - a;
-      int slot = a < 0 ? victims[j] : snapshot[a] & SlotMask;
-      int value = local_physical_row(scratch + HotPages, slot, 0);
-      // Preserve the miss bit until each query has emitted its signed route.
-      tokenOwner[i] = a < 0 ? ~value : value;
-      if (a < 0) {
-        int token = scratch[UniqueTokens + i];
-        int pages = rows <= MaxRowsWithHostPages ? RetainedPages : CachedHostPages;
-        int host = physical_row(scratch + pages, source, columns, token, MaxRetainedPages);
-        scratch[UniqueTokens + i] = host;
-        asc_stcg(cachedTokens + slot, token);
-        asc_stcg(hostRows + slot, host);
-        if (hasSwaps) {
-          asc_stcg(src + j, host);
-          asc_stcg(dst + j, value);
-        }
+
+  const int totalHits = int(unsigned(total) >> 16);
+  const int totalDuplicates = total & 65535;
+  const int unmatched = capacity - totalHits;
+  const int reclaims = totalMisses > unmatched ? min_int(totalMisses - unmatched, totalDuplicates) : 0;
+  const int available = unmatched + reclaims;
+  const int usedSlots = (totalHits - totalDuplicates) + totalMisses;
+  if (totalMisses > available || usedSlots > int(params[MaxUnionRows])) {
+    if (params[RefillPlan]) __trap();
+    if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = usedSlots;
+    if (!tid) params[StateIndex] = uint64_t(-2);
+    return;
+  }
+  const int hotPageCount = int(params[HotPageCount]);
+  const unsigned hotBlocks = geom.div(unsigned(params[HotRows]));
+  GlobalRows hotTable = (GlobalRows)params[HotTable] + request * params[HotStride];
+  if (scratch[Summary + MissingPage]) {
+    int bad = 0;
+    for (int r = tid; r < capacity; r += kThreads) {
+      unsigned mask = scratch[PeerHit32k + (r >> 5)];
+      int evict = r - int(unsigned(scratch[HitBase32k + (r >> 5)]) >> 16) - count_prior_bits(mask, r);
+      if (((mask >> (r & 31)) & 1U) || evict < totalMisses) {
+        int slot = int(asc_ldcg(lruBackup + r));
+        bad |= unsigned(hot_page_block<Mode, true>(scratch, hotTable, hotPageCount, geom.div(unsigned(slot)))) >=
+               hotBlocks;
       }
     }
+    if (bad) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
     asc_syncthreads();
+    if (scratch[Summary + InvalidSlot]) {
+      if (params[RefillPlan]) __trap();
+      if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
+      if (!tid) params[StateIndex] = uint64_t(-2);
+      return;
+    }
   }
-  // Inactive lanes must still reach the refill mask barrier below.
-  if (row < rows) {
-    const int begin = scratch[BeginCol + row], end = rank == teamSize - 1 ? kTopK : scratch[EndCol + row];
-    GlobalRows physical = (GlobalRows)params[PhysicalIndices] + (first + row) * kTopK;
-    GlobalRows attention = params[AttentionIndices]
-                               ? (GlobalRows)params[AttentionIndices] + (first + row) * params[AttentionStride]
-                               : nullptr;
-    const bool hasPlan = params[RefillPlan] != 0;
-    GlobalRows plan = hasPlan ? (GlobalRows)params[RefillPlan] + (first + row) * kRefillStride : nullptr;
-    const int blockStride = params[AttentionBlockStride];
-    const int bias = prior - scratch[Prefix + row * 64];
-    const int colStep = 1 << shift;
-    const int colInit = begin + (tid & (colStep - 1));
-    if (useCachedTokens) {
-      for (int col = colInit; col < end; col += colStep) {
-        const int i = row * kTopK + col;
-        int value = scratch[i];
-        int route = -1;
-        if (value < -1) {
-          const int taggedId = -2 - value;
-          const int id = taggedId & SlotMask;
-          value = tokenOwner[id];
-          if (value < 0) {
-            value = ~value;
-            const int host = scratch[UniqueTokens + id];
-            route = (taggedId & SlotFlag) ? host : -2 - host;
-          }
-        }
-        const int tile = i >> 5;
-        const int p = bias + scratch[Prefix + tile];
-        const unsigned strong = scratch[AboveCutoff + tile], tie = scratch[CutoffTies + tile];
-        const int aboveRank = (p >> 16) + count_prior_bits(strong, col);
-        const int tieRank = (p & 65535) + count_prior_bits(tie, col);
-        const int dest = value < 0 ? kTopK - 1 - col + aboveRank + tieRank
-                                   : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
-        const int packed = value < 0 ? -1 : (value >> 7) * blockStride + (value & 127);
-        asc_stcg(physical + dest, value);
-        if (attention) asc_stcg(attention + dest, packed);
-        if (hasPlan) {
-          asc_stcg(plan + dest, value < 0 ? -1 : route);
-          if (value >= 0 && route != -1) {
-            const int group = dest >> 5;
-            const unsigned bit = 1U << (group & 31);
-            lowMask |= group < 32 ? bit : 0;
-            highMask |= group >= 32 ? bit : 0;
-          }
-        }
-      }
-    } else {
-      GlobalRows exchangeTokens = (GlobalRows)params[ExchangeTokens];
-      for (int col = colInit; col < end; col += colStep) {
-        const int i = row * kTopK + col;
-        int value = scratch[i];
-        int route = -1;
-        if (value < -1) {
-          const int taggedId = -2 - value;
-          const int id = taggedId & SlotMask;
-          const int assignment = tokenOwner[id];
-          const int j = missOffset - 1 - assignment;
-          const int slot = assignment < 0 ? victims[j] : snapshot[assignment] & SlotMask;
-          value = local_physical_row(scratch + HotPages, slot, 0);
-          if (assignment < 0 && (hasPlan || (taggedId & SlotFlag))) {
-            const int token = asc_ldcg(exchangeTokens + id);
-            const int host = global_physical_row(source, params[SourceCols], token);
-            route = (taggedId & SlotFlag) ? host : -2 - host;
-            if (taggedId & SlotFlag) {
-              asc_stcg(cachedTokens + slot, token);
-              asc_stcg(hostRows + slot, host);
-              if (hasSwaps) {
-                asc_stcg(src + j, host);
-                asc_stcg(dst + j, value);
-              }
-            }
-          }
-          if (unsigned(value) >= params[HotRows]) value = -1;
-        }
-        const int tile = i >> 5;
-        const int p = bias + scratch[Prefix + tile];
-        const unsigned strong = scratch[AboveCutoff + tile], tie = scratch[CutoffTies + tile];
-        const int aboveRank = (p >> 16) + count_prior_bits(strong, col);
-        const int tieRank = (p & 65535) + count_prior_bits(tie, col);
-        const int dest = value < 0 ? kTopK - 1 - col + aboveRank + tieRank
-                                   : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
-        const int packed = value < 0 ? -1 : (value >> 7) * blockStride + (value & 127);
-        asc_stcg(physical + dest, value);
-        if (attention) asc_stcg(attention + dest, packed);
-        if (hasPlan) {
-          asc_stcg(plan + dest, value < 0 ? -1 : route);
-          if (value >= 0 && route != -1) {
-            const int group = dest >> 5;
-            const unsigned bit = 1U << (group & 31);
-            lowMask |= group < 32 ? bit : 0;
-            highMask |= group >= 32 ? bit : 0;
-          }
-        }
+  const int segStart = (capacity * rank) / teamSize;
+  const int segEnd = (capacity * (rank + 1)) / teamSize;
+  if (!reclaims && localMisses) {
+    const int lo = scratch[ScanTmp];
+    for (int r = 32 * lo + tid; r < capacity; r += kThreads) {
+      int w = r >> 5;
+      unsigned mask = scratch[PeerHit32k + w];
+      int index = r - int(unsigned(scratch[HitBase32k + w]) >> 16) - count_prior_bits(mask, r);
+      if (index >= missOffset + localMisses) break;
+      if (index >= missOffset && !(mask & (1U << (r & 31)))) {
+        victims[index - missOffset] = uint16_t(asc_ldcg(lruBackup + r));
       }
     }
   }
-  if (params[RefillPlan]) {
-    // Reconverge before shuffle, including lanes outside the last tile.
-#pragma unroll
-    for (int delta = 16; delta; delta >>= 1) {
-      lowMask |= asc_shfl_down(lowMask, delta, 32);
-      highMask |= asc_shfl_down(highMask, delta, 32);
+  const int from = reclaims ? 0 : segStart;
+  const int until = reclaims ? capacity : segEnd;
+  for (int r = from + tid; r < until; r += kThreads) {
+    int w = r >> 5;
+    unsigned flag = 1U << (r & 31);
+    unsigned mask = scratch[PeerHit32k + w];
+    int h = int(unsigned(scratch[HitBase32k + w]) >> 16) + count_prior_bits(mask, r);
+    int reclaimed = 0;
+    bool recycle = false;
+    if (reclaims) {
+      unsigned duplicateMask = scratch[PeerDup32k + w];
+      int priorDuplicates = (scratch[HitBase32k + w] & 65535) + count_prior_bits(duplicateMask, r);
+      recycle = (duplicateMask & flag) && priorDuplicates < reclaims;
+      reclaimed = min_int(priorDuplicates, reclaims);
     }
-    if (!(tid & 31)) {
-      refillMask[tid >> 4] = lowMask;
-      refillMask[(tid >> 4) + 1] = highMask;
+    int slot = int(asc_ldcg(lruBackup + r));
+    bool victim = !(mask & flag) || recycle;
+    int index = recycle ? unmatched + reclaimed : r - h;
+    if (reclaims && victim && index >= missOffset && index < missOffset + localMisses) {
+      victims[index - missOffset] = uint16_t(slot);
     }
-    asc_syncthreads();
-    // Each core owns two words in the plan tail until the cross-core barrier.
-    if (tid < rows * kRefillMaskWords) {
-      GlobalRows out = (GlobalRows)params[RefillPlan] + (first + tid / kRefillMaskWords) * kRefillStride + kTopK;
-      const int warps = 1 << (shift - 5);
-      unsigned mask = 0;
-      for (int w = 0; w < warps; ++w) mask |= refillMask[((tid >> 1) * warps + w) * 2 + (tid & 1)];
-      asc_stcg(out + kRefillMaskWords * rank + (tid & 1), int32_t(mask));
+    if (!reclaims || (r >= segStart && r < segEnd)) {
+      int out = available + h - reclaimed;
+      if (victim) {
+        out = index < totalMisses ? available - totalMisses + index : index - totalMisses;
+        if (index >= totalMisses && (staleMask[w] & flag)) {
+          asc_stcg(cachedTokens + slot, int32_t{-1});
+          asc_stcg(hostRows + slot, int32_t{-1});
+        }
+      }
+      asc_stcg(order + out, int16_t(slot));
     }
   }
+  if (!rank && !tid && params[Stats]) {
+    auto stats = (GlobalI64)params[Stats];
+    asc_atomic_add(stats, int64_t(hostReferences) - totalMisses);
+    asc_atomic_add(stats + 1, int64_t(totalMisses));
+  }
+  emit_commit_outputs<Mode, true>(geom, params, scratch, request, tid, teamSize, rank, first, rows, shift, row,
+                                  totalMisses, missOffset, prior, aboveCount, nullptr, victims, hotTable, hotPageCount,
+                                  hostRows, cachedTokens, hasSwaps, src, dst);
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void clear_inactive(Params params, int request) {
@@ -1490,6 +2021,19 @@ __aicore__ inline void stage_pages(AscendC::LocalTensor<int32_t> dst, GlobalRows
   }
 }
 
+__aicore__ inline void stage_i16(AscendC::LocalTensor<int16_t> dst, __gm__ int16_t* table, int count) {
+  AscendC::GlobalTensor<int16_t> src;
+  src.SetGlobalBuffer(table);
+  if ((count & 15) == 0) {
+    AscendC::DataCopy(dst, src, count);
+  } else {
+    AscendC::DataCopyExtParams params{1, uint32_t(count * sizeof(int16_t)), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int16_t> pad{false, 0, 0, 0};
+    AscendC::DataCopyPad(dst, src, params, pad);
+  }
+}
+
+template <BlockMode Mode, bool LargeHot>
 __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTensor<float> storage, int block) {
   auto scratch = (LocalWords)storage.GetPhyAddr();
   const int teamSize = params[CoresPerRequest], rank = block % teamSize, request = block / teamSize;
@@ -1520,13 +2064,16 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
   }
   fence<AscendC::HardEvent::S_V>(pipe);
   const bool valid = active && int(params[StateIndex]) >= 0;
-  const int words = SummaryWords + 2 * (int(params[Capacity]) / 32);
+  const int words = int(params[SummaryStride]);
+  int rows = 0;
+  int span = 0;
   AscendC::GlobalTensor<int32_t> exchange;
   if (valid) {
     // Disjoint request summaries let the next round start while peers
     // finish reading this round. Only the local UB is reused.
-    exchange.SetGlobalBuffer((GlobalRows)params[Exchange] + request * teamSize * words);
-    const int first = int(params[FirstRow]), rows = int(params[RowLimit]) - first;
+    exchange.SetGlobalBuffer((GlobalRows)params[Exchange] + uint64_t(request) * uint64_t(teamSize) * uint64_t(words));
+    const int first = int(params[FirstRow]);
+    rows = int(params[RowLimit]) - first;
     AscendC::GlobalTensor<int32_t> q;
     q.SetGlobalBuffer((GlobalRows)params[LogicalIndices] + first * params[LogicalStride]);
     if (params[LogicalStride] == kTopK)
@@ -1545,10 +2092,9 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
       stage_pages(mem[RetainedPages + 2048],
                   (GlobalRows)params[ResidentTable] + params[StateIndex] * params[ResidentStride], params[ResidentCols]);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evTables);
-    AscendC::GlobalTensor<int16_t> lru;
-    lru.SetGlobalBuffer((__gm__ int16_t*)params[Lru] + params[StateIndex] * params[Capacity]);
-    const bool prefetchLru = rows <= MaxRowsWithEarlyLru && params[Capacity] <= PrefetchSlots;
-    if (prefetchLru) AscendC::DataCopy(mem[EarlySnapshot].ReinterpretCast<int16_t>(), lru, int(params[Capacity]));
+    __gm__ int16_t* lruPtr = (__gm__ int16_t*)params[Lru] + params[StateIndex] * params[Capacity];
+    const bool prefetchLru = !LargeHot && rows <= MaxRowsWithEarlyLru && int(params[Capacity]) <= PrefetchSlots;
+    if (prefetchLru) stage_i16(mem[EarlySnapshot].ReinterpretCast<int16_t>(), lruPtr, int(params[Capacity]));
     merge_two_segment_rows(pipe, params, storage, scratch, rows);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evTables);
     pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(evTables);
@@ -1561,53 +2107,73 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
                     params[ResidentCols]);
       fence<AscendC::HardEvent::MTE2_V>(pipe);
     }
-    asc_vf_call<map_selected_rows>(dim3(kThreads), params, scratch, request);
+    asc_vf_call<map_selected_rows<Mode>>(dim3(kThreads), params, scratch, request);
     fence<AscendC::HardEvent::V_S>(pipe);
     if (rows > 1 && params[UseSortedMerge]) merge_sorted_rows(storage, scratch, rows);
     const int cap = int(params[Capacity]);
-    const int span = int(params[TokenLimit]) - int(params[FirstToken]);
-    const bool fastMte2Plan = params[UseSortedMerge] && prefetchLru && retainHost && cap <= 8192 &&
-                              span <= 131072 && int(params[CandidateCount]) <= 4096;
-    if (fastMte2Plan) {
-      params[TokenOwnerOff] = FastTokenOwnerOff;
+    span = int(params[TokenLimit]) - int(params[FirstToken]);
+    if constexpr (LargeHot) {
       fence<AscendC::HardEvent::S_V>(pipe);
-      AscendC::GlobalTensor<int32_t> ctGm, hrGm;
-      ctGm.SetGlobalBuffer((GlobalRows)params[CachedTokens] + params[StateIndex] * cap);
-      hrGm.SetGlobalBuffer((GlobalRows)params[HostRowTags] + params[StateIndex] * cap);
-      const bool overlapHr = int(params[CandidateCount]) <= 3584;
-      if (overlapHr) AscendC::DataCopy(mem[UbHostRowsOff], hrGm, cap);
-      asc_vf_call<index_sorted_fast>(dim3(kThreads), params, scratch);
-      fence<AscendC::HardEvent::V_MTE2>(pipe);
-      AscendC::DataCopy(mem[UbCachedTokensOff], ctGm, cap);
-      if (!overlapHr) AscendC::DataCopy(mem[UbHostRowsOff], hrGm, cap);
-      fence<AscendC::HardEvent::MTE2_V>(pipe);
-      asc_vf_call<plan_evictions_ub>(dim3(kThreads), params, scratch);
-    } else {
-      params[TokenOwnerOff] = MergeScratch;
-      fence<AscendC::HardEvent::S_V>(pipe);
-      asc_vf_call<match_cached_tokens>(dim3(kThreads), params, scratch, request);
-      if (!prefetchLru) {
-        fence<AscendC::HardEvent::V_MTE2>(pipe);
-        AscendC::DataCopy(mem[Snapshot].ReinterpretCast<int16_t>(), lru, cap);
-      }
-      fence<AscendC::HardEvent::MTE2_V>(pipe);
+      asc_vf_call<match_and_plan_32k<Mode>>(dim3(kThreads), params, scratch, request);
       fence<AscendC::HardEvent::V_S>(pipe);
-      if (span <= CompactTokenLimit &&
-          params[UniqueCount] <= MaxCachedTokens && rows > MaxRowsWithHostPages && params[SourceCols] <= MaxRetainedPages)
-        stage_pages(mem[CachedHostPages], (GlobalRows)params[HostTable] + request * params[SourceStride],
-                    params[SourceCols]);
-      asc_vf_call<plan_evictions>(dim3(kThreads), params, scratch);
+      const int summaryOff = int(params[SummaryOutOff]);
+      fence<AscendC::HardEvent::V_MTE3>(pipe);
+      AscendC::DataCopy(exchange[rank * words], mem[summaryOff], words);
+      fence<AscendC::HardEvent::MTE3_S>(pipe);
+    } else {
+      const bool fastMte2Plan = params[UseSortedMerge] && prefetchLru && retainHost && cap <= 8192 &&
+                                span <= 131072 && int(params[CandidateCount]) <= 4096;
+      if (fastMte2Plan) {
+        params[TokenOwnerOff] = FastTokenOwnerOff;
+        fence<AscendC::HardEvent::S_V>(pipe);
+        GlobalRows ctPtr = (GlobalRows)params[CachedTokens] + params[StateIndex] * cap;
+        GlobalRows hrPtr = (GlobalRows)params[HostRowTags] + params[StateIndex] * cap;
+        const bool overlapHr = int(params[CandidateCount]) <= 3584;
+        if (overlapHr) stage_pages(mem[UbHostRowsOff], hrPtr, cap);
+        asc_vf_call<index_sorted_fast>(dim3(kThreads), params, scratch);
+        fence<AscendC::HardEvent::V_MTE2>(pipe);
+        stage_pages(mem[UbCachedTokensOff], ctPtr, cap);
+        if (!overlapHr) stage_pages(mem[UbHostRowsOff], hrPtr, cap);
+        fence<AscendC::HardEvent::MTE2_V>(pipe);
+        asc_vf_call<plan_evictions_ub<Mode>>(dim3(kThreads), params, scratch, request);
+      } else {
+        params[TokenOwnerOff] = MergeScratch;
+        fence<AscendC::HardEvent::S_V>(pipe);
+        asc_vf_call<match_cached_tokens<Mode>>(dim3(kThreads), params, scratch, request);
+        if (!prefetchLru) {
+          fence<AscendC::HardEvent::V_MTE2>(pipe);
+          stage_i16(mem[Snapshot].ReinterpretCast<int16_t>(), lruPtr, cap);
+        }
+        fence<AscendC::HardEvent::MTE2_V>(pipe);
+        fence<AscendC::HardEvent::V_S>(pipe);
+        if (span <= CompactTokenLimit && params[UniqueCount] <= MaxCachedTokens && rows > MaxRowsWithHostPages &&
+            params[SourceCols] <= MaxRetainedPages)
+          stage_pages(mem[CachedHostPages], (GlobalRows)params[HostTable] + request * params[SourceStride],
+                      params[SourceCols]);
+        asc_vf_call<plan_evictions<Mode>>(dim3(kThreads), params, scratch, request);
+      }
+      fence<AscendC::HardEvent::V_MTE3>(pipe);
+      AscendC::DataCopy(exchange[rank * words], mem[Summary], words);
+      fence<AscendC::HardEvent::MTE3_S>(pipe);
     }
-    fence<AscendC::HardEvent::V_MTE3>(pipe);
-    AscendC::DataCopy(exchange[rank * words], mem[Summary], words);
-    fence<AscendC::HardEvent::MTE3_S>(pipe);
   }
   // Even padded requests must reach the same grid-wide rendezvous.
   AscendC::SyncAll<true>();
   if (valid) {
-    AscendC::DataCopy(mem[Peers], exchange, words * teamSize);
-    fence<AscendC::HardEvent::MTE2_V>(pipe);
-    asc_vf_call<commit_refills>(dim3(kThreads), params, scratch, request);
+    if constexpr (LargeHot) {
+      fence<AscendC::HardEvent::V_MTE2>(pipe);
+      if (span <= CompactTokenLimit && params[UniqueCount] <= MaxCachedTokens && rows > MaxRowsWithHostPages &&
+          params[SourceCols] <= MaxRetainedPages)
+        stage_pages(mem[CachedHostPages], (GlobalRows)params[HostTable] + request * params[SourceStride],
+                    params[SourceCols]);
+      AscendC::DataCopy(mem[Peers32k], exchange, words * teamSize);
+      fence<AscendC::HardEvent::MTE2_V>(pipe);
+      asc_vf_call<commit_refills_32k<Mode>>(dim3(kThreads), params, scratch, request);
+    } else {
+      AscendC::DataCopy(mem[Peers], exchange, words * teamSize);
+      fence<AscendC::HardEvent::MTE2_V>(pipe);
+      asc_vf_call<commit_refills<Mode>>(dim3(kThreads), params, scratch, request);
+    }
   }
   fence<AscendC::HardEvent::V_S>(pipe);
   if (active && (int(params[StateIndex]) < 0 || int(params[ActiveRows]) < int(params[Rows]))) {
