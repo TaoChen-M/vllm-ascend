@@ -182,6 +182,7 @@ constexpr int32_t kNegFloatBase = int32_t(0xbf800000);
 constexpr int32_t kNegFloatInv = int32_t(0x40800000);
 constexpr int kTailStageBase = MergeScratch + 16384;  // 32B-aligned staging for up to 3 leading segment-2 proposals per row.
 static_assert(kTailStageBase + 4 * 256 == MergedPairs);
+static_assert(kTailStageBase + (MergeScratch / kTopK) * 8 <= MergedPairs);
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void scan_prefix_fallback(Params params, LocalWords scratch,
                                                                                int batchStart, int batchRows) {
@@ -327,7 +328,7 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
     }
 
     // For any unaligned split point ((sp & 3) != 0), stage ONLY the 1..3 leading
-    // elements of segment 2 (with is_eq=1 in LSB) into 32B-aligned kTailStageBase + r * 8.
+    // elements of segment 2 (with is_eq=1 in LSB) into 32B-aligned kTailStageBase + (batchStart + r) * 8.
     // The 32B-aligned tail [spAlign..vl) gets +1 on even int32 words via masked Vector Adds
     // and merges in one 3-way hardware MrgSort. Zero overflow, zero V_S stall, zero unpack VF.
     if (anyMerge) {
@@ -338,7 +339,7 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
           const int headEnd = spAlign < vl ? spAlign : vl;
           const int headLen = headEnd - sp;
           LocalWords rowPtr = scratch + (batchStart + r) * kTopK;
-          auto tailDst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase + r * 8);
+          auto tailDst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase + (batchStart + r) * 8);
           for (int j = 0; j < headLen; ++j) {
             const int32_t tok = rowPtr[sp + j] & (kCutoffBit - 1);
             tailDst64[j] = int64_t(int32_t((tok << 1) + 1 + kNegFloatBase));
@@ -405,7 +406,7 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
         const int headEnd = spAlign < vl ? spAlign : vl;
         const uint16_t headLen = uint16_t(headEnd - sp);
         const uint16_t tailLen = uint16_t(vl - headEnd);
-        const int headBase = kTailStageBase + r * 8;
+        const int headBase = kTailStageBase + (batchStart + r) * 8;
         if (tailLen == 0) {
           AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[headBase], storage[srcBase], storage[srcBase]};
           uint16_t lens[4]{uint16_t(sp), headLen, 0, 0};
@@ -862,9 +863,18 @@ __simt_callee__ inline int index_sorted_tokens(Params params, LocalWords scratch
       } else {
         asc_stcg((GlobalRows)params[ExchangeTokens] + id, key + low);
       }
-      // The large index holds one base per 256-token group. A group
-      // covers at most two pages and any live writes form a suffix.
-      if (!i || q[2 * i - 1] < 0 || ((kDescendingKeyBase - q[2 * i - 2] - low) >> group) != (key >> group)) {
+      // Skip intervening non-Host entries so Resident tokens inside the same
+      // 32-token or 256-token group cannot cause a later Host head to clobber base[].
+      bool firstInGroup = !i;
+      if (!firstInGroup) {
+        int prev = i - 1;
+        while (prev >= 0 && q[2 * prev + 1] < 0 &&
+               ((kDescendingKeyBase - q[2 * prev] - low) >> group) == (key >> group)) {
+          --prev;
+        }
+        firstInGroup = prev < 0 || ((kDescendingKeyBase - q[2 * prev] - low) >> group) != (key >> group);
+      }
+      if (firstInGroup) {
         base[key >> group] = uint16_t(id);
       }
     }
@@ -2012,7 +2022,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void publish_refill_bitmap(
 __aicore__ inline void stage_pages(AscendC::LocalTensor<int32_t> dst, GlobalRows table, int columns) {
   AscendC::GlobalTensor<int32_t> src;
   src.SetGlobalBuffer(table);
-  if ((columns & 7) == 0) {
+  if ((columns & 7) == 0 && (reinterpret_cast<uintptr_t>(table) & 31ULL) == 0) {
     AscendC::DataCopy(dst, src, columns);
   } else {
     AscendC::DataCopyExtParams params{1, uint32_t(columns * sizeof(int32_t)), 0, 0, 0};
@@ -2024,7 +2034,7 @@ __aicore__ inline void stage_pages(AscendC::LocalTensor<int32_t> dst, GlobalRows
 __aicore__ inline void stage_i16(AscendC::LocalTensor<int16_t> dst, __gm__ int16_t* table, int count) {
   AscendC::GlobalTensor<int16_t> src;
   src.SetGlobalBuffer(table);
-  if ((count & 15) == 0) {
+  if ((count & 15) == 0 && (reinterpret_cast<uintptr_t>(table) & 31ULL) == 0) {
     AscendC::DataCopy(dst, src, count);
   } else {
     AscendC::DataCopyExtParams params{1, uint32_t(count * sizeof(int16_t)), 0, 0, 0};
@@ -2074,12 +2084,14 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
     exchange.SetGlobalBuffer((GlobalRows)params[Exchange] + uint64_t(request) * uint64_t(teamSize) * uint64_t(words));
     const int first = int(params[FirstRow]);
     rows = int(params[RowLimit]) - first;
-    AscendC::GlobalTensor<int32_t> q;
-    q.SetGlobalBuffer((GlobalRows)params[LogicalIndices] + first * params[LogicalStride]);
-    if (params[LogicalStride] == kTopK)
+    GlobalRows qPtr = (GlobalRows)params[LogicalIndices] + first * params[LogicalStride];
+    if (params[LogicalStride] == kTopK && (reinterpret_cast<uintptr_t>(qPtr) & 31ULL) == 0) {
+      AscendC::GlobalTensor<int32_t> q;
+      q.SetGlobalBuffer(qPtr);
       AscendC::DataCopy(mem, q, rows * kTopK);
-    else
-      for (int r = 0; r < rows; ++r) AscendC::DataCopy(mem[r * kTopK], q[r * params[LogicalStride]], kTopK);
+    } else {
+      for (int r = 0; r < rows; ++r) stage_pages(mem[r * kTopK], qPtr + r * params[LogicalStride], kTopK);
+    }
     const int pages = (rows == 1 || rows > 4) ? MergeScratch : MergedPairs;
     const bool retainHost = rows <= MaxRowsWithHostPages && params[SourceCols] <= MaxRetainedPages;
     const bool retainBoth = rows <= MaxRowsWithHostPages && params[SourceCols] <= 2048 && params[ResidentCols] <= 2048;
