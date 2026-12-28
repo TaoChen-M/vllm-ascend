@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 from tests.ut.base import TestBase
@@ -13,6 +13,7 @@ from vllm_ascend.quantization.method_adapters import (
     AscendLinearMethod,
     _make_mx_scale_weight_loader,
 )
+from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.base import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme
 
 MODULE = "vllm_ascend.quantization.method_adapters"
@@ -48,6 +49,51 @@ def test_mx_scale_weight_loader_preserves_group_phase(pre_sharded, checkpoint_dt
     torch.testing.assert_close(param, expected)
     assert param.data_ptr() == ptr
     fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
+def test_dequantize_mxfp8_projection(scale_dtype):
+    scheme = MagicMock(spec=AscendW8A8MXFP8DynamicLinearMethod, group_size=32)
+    layer = _make_layer()
+    layer.params_dtype = torch.bfloat16
+    values = torch.tensor([[1.5], [-2.0]]).expand(2, 35).contiguous()
+    layer.weight = torch.nn.Parameter(values.to(torch.float8_e4m3fn), requires_grad=False)
+    scales = torch.tensor([[126, 129], [128, 127]], dtype=torch.uint8)
+    layer.weight_scale = scales.view(scale_dtype)
+
+    # Let CPU Torch perform the actual byte views, conversion and multiplication.
+    npu = MagicMock(type="npu")
+    original_to = torch.Tensor.to
+    transfers = []
+
+    def emulate_transfer(tensor, *args, **kwargs):
+        if args and args[0] is npu:
+            transfers.append(tensor.dtype)
+            return tensor
+        return original_to(tensor, *args, **kwargs)
+
+    with patch.object(torch.nn.Parameter, "device", npu), patch.object(torch.Tensor, "to", emulate_transfer):
+        result = AscendLinearMethod(scheme).dequantize_weight(layer)
+
+    expected = torch.tensor([[0.75] * 32 + [6.0] * 3, [-4.0] * 32 + [-2.0] * 3], dtype=torch.bfloat16)
+    torch.testing.assert_close(result, expected)
+    assert transfers == [torch.bfloat16]
+
+
+@pytest.mark.parametrize("case", ["cpu", "other_scheme", "group_size", "missing", "shape", "dtype", "unaligned_tp"])
+def test_dequantize_keeps_core_fallback(case):
+    scheme = MagicMock(spec=AscendLinearScheme if case == "other_scheme" else AscendW8A8MXFP8DynamicLinearMethod)
+    scheme.group_size = 16 if case == "group_size" else 32
+    layer = MagicMock(spec=RowParallelLinear, tp_rank=1) if case == "unaligned_tp" else _make_layer()
+    layer.weight = torch.nn.Parameter(torch.empty(2, 48, dtype=torch.float8_e4m3fn), requires_grad=False)
+    layer.weight_scale = None
+    if case != "missing":
+        layer.weight_scale = torch.empty(
+            2, 1 if case == "shape" else 2, dtype=torch.float32 if case == "dtype" else torch.uint8
+        )
+    device = torch.device("cpu") if case == "cpu" else MagicMock(type="npu")
+    with patch.object(torch.nn.Parameter, "device", device), pytest.raises(NotImplementedError):
+        AscendLinearMethod(scheme).dequantize_weight(layer)
 
 
 class TestAscendLinearMethod(TestBase):
