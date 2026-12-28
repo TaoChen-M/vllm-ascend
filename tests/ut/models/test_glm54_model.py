@@ -292,6 +292,27 @@ def projection(method_cls):
     return SimpleNamespace(quant_method=SimpleNamespace(quant_method=method))
 
 
+def make_sfa_impl(monkeypatch, vllm_config, kv_b_proj):
+    def init(self):
+        self.vllm_config = vllm_config
+        self.kv_b_proj = kv_b_proj
+        self.use_index_cache = False
+
+    monkeypatch.setattr(sfa_v1.AscendSFAImpl, "__init__", init)
+    return Glm54SFAImpl()
+
+
+@pytest.mark.parametrize("draft,share", [(True, True), (True, False), (False, True)])
+def test_only_mtp_retains_topk_for_iteration_sharing(monkeypatch, draft, share):
+    cfg = config()
+    text = cfg.model_config.hf_config
+    text.index_share_for_mtp_iteration = share
+    if draft:
+        cfg.model_config.hf_config = glm54_config.get_glm54_mtp_config(text)
+    impl = make_sfa_impl(monkeypatch, cfg, nn.Module())
+    assert impl.use_index_cache == (draft and share)
+
+
 @pytest.mark.parametrize("excluded", [True, False])
 def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded):
     layer = nn.Module()
@@ -305,8 +326,7 @@ def test_mxfp8_kv_b_proj_is_dense_before_sfa_absorption(monkeypatch, excluded):
         layer.quant_method = projection(AscendW8A8MXFP8DynamicLinearMethod).quant_method
         layer.quant_method.quant_method.group_size = 32
         layer.weight_scale = nn.Parameter(scale, requires_grad=False)
-    monkeypatch.setattr(sfa_v1.AscendSFAImpl, "__init__", lambda self: setattr(self, "kv_b_proj", layer))
-    impl = Glm54SFAImpl()
+    impl = make_sfa_impl(monkeypatch, config(), layer)
     if excluded:
         assert isinstance(layer.quant_method, AscendUnquantizedLinearMethod)
     else:
