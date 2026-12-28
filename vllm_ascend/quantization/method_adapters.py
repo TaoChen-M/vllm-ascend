@@ -28,14 +28,7 @@ from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm_ascend.distributed.parallel_state import get_mlp_tp_group, get_otp_group
 from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
 
-from .methods import (
-    AscendAttentionScheme,
-    AscendLinearScheme,
-    AscendMoEScheme,
-    AscendW8A8MXFP8DynamicLinearMethod,
-    is_mx_quant_type,
-    resolve_block_scales,
-)
+from .methods import AscendAttentionScheme, AscendLinearScheme, AscendMoEScheme, is_mx_quant_type
 from .methods.base import PreparedLinearInput
 
 # vLLM's typed parameter classes take these through their constructor and expose
@@ -210,33 +203,6 @@ class AscendLinearMethod(LinearMethodBase):
                     input_size_per_partition,
                     self.quant_method.group_size,
                 )
-
-    def dequantize_weight(self, layer: torch.nn.Module):
-        """Restore serialized MXFP8 weights for projections that run in BF16."""
-        weight = getattr(layer, "weight", None)
-        scale = getattr(layer, "weight_scale", None)
-        if (
-            weight is None
-            or weight.device.type != "npu"
-            or weight.dtype != torch.float8_e4m3fn
-            or weight.ndim != 2
-            or not isinstance(self.quant_method, AscendW8A8MXFP8DynamicLinearMethod)
-            or self.quant_method.group_size != 32
-            or scale is None
-            or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
-            or scale.shape != (weight.shape[0], (weight.shape[1] + 31) // 32)
-        ):
-            return super().dequantize_weight(layer)
-
-        # A row shard starting inside a global group needs a shifted first scale.
-        if isinstance(layer, RowParallelLinear) and layer.tp_rank * weight.shape[1] % 32:
-            return super().dequantize_weight(layer)
-
-        # TODO: Remove the host path when torch_npu supports Core's E8M0
-        # conversion. Copy the bytes before reinterpreting either FP8 dtype.
-        values = weight.view(torch.uint8).cpu().view(torch.float8_e4m3fn)
-        factors = scale.view(torch.uint8).cpu().view(torch.float8_e8m0fnu).float()
-        return resolve_block_scales(values, factors, 1, 32, layer.params_dtype).to(weight.device)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(self.quant_method, "process_weights_after_loading"):
